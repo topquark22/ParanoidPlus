@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-namespace ParanoidPlus.Experimental {
+namespace ParanoidPlus.Etw {
     public static partial class ShadowCopyEtw {
         public const string MonitorSessionName = "ParanoidPlus-VssEtw-Monitor";
         private static readonly Guid MonitorSessionGuid = new Guid("6a2dc651-e998-4a7b-8928-d0dccf2863e2");

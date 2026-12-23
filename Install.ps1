@@ -58,7 +58,7 @@ foreach ($name in $scriptNames) {
 $etwDir = Join-Path $installDir 'Etw'
 New-Item -ItemType Directory -Path $etwDir -Force | Out-Null
 foreach ($name in @('ShadowCopyEtw.cs', 'ShadowCopyReadMonitor.cs', 'Test-KernelFileSchema.ps1')) {
-    Copy-Item (Join-Path $sourceDir "experimental\$name") (Join-Path $etwDir $name) -Force
+    Copy-Item (Join-Path $sourceDir "Etw\$name") (Join-Path $etwDir $name) -Force
 }
 
 $whitelistPath = Join-Path $installDir 'ServiceWhitelist.txt'

@@ -8,8 +8,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-namespace ParanoidPlus.Experimental {
-    // Shared prototype and persistent collector. No raw events or file names are saved.
+namespace ParanoidPlus.Etw {
+    // Shared standalone and persistent collector. No raw events or file names are saved.
     public static partial class ShadowCopyEtw {
         public const string SessionName = "ParanoidPlus-VssEtw-Prototype";
         private static readonly Guid FileProvider = new Guid("EDD08927-9CC4-4E65-B970-C2560FB5C289");

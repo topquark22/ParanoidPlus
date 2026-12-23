@@ -355,7 +355,7 @@ From elevated 64-bit Windows PowerShell in the repository:
 ```
 
 As above, use a test volume with sufficient shadow storage; the test creates and
-deletes its own real snapshot. It verifies the independent prototype's negative
+deletes its own real snapshot. It verifies the standalone collector's negative
 and positive controls and checks the installed read monitor's matching logged
 completed bytes and queued notifications. Confirm the audible alert and popup
 yourself. The test snapshot's creation alert alone is whitelisted.
@@ -366,7 +366,7 @@ Check the monitor heartbeat at any time:
 Get-Content "$env:LOCALAPPDATA\ParanoidPlus\State\ShadowCopyRead.status"
 ```
 
-See [the collector documentation](experimental/README.md) for attribution and
+See [the collector documentation](Etw/README.md) for attribution and
 coverage limitations. This detects observed completed kernel reads, not unique
 file bytes, raw-sector imaging, network transmission or proof of exfiltration.
 Cached I/O, aliases, missed name events, already-open handles, unverified process
@@ -437,8 +437,8 @@ test\Test-RemoteLogonAlert.ps1
 test\Test-ServiceInstallAlert.ps1
 test\Test-ShadowCopyAlert.ps1
 test\Test-ShadowCopyReadCollector.ps1
-experimental\ShadowCopyEtw.cs
-experimental\ShadowCopyReadMonitor.cs
-experimental\Test-KernelFileSchema.ps1
-experimental\Watch-ShadowCopyReads.ps1
+Etw\ShadowCopyEtw.cs
+Etw\ShadowCopyReadMonitor.cs
+Etw\Test-KernelFileSchema.ps1
+Etw\Watch-ShadowCopyReads.ps1
 ```

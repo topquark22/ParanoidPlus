@@ -13,8 +13,8 @@ if (-not [Environment]::Is64BitProcess) {
 }
 
 # This test creates a real VSS snapshot. Use a test volume with sufficient shadow storage.
-# All captured output is limited to prototype statistics and process basenames; no ETL.
-$watcher = Join-Path (Split-Path $PSScriptRoot -Parent) 'experimental\Watch-ShadowCopyReads.ps1'
+# All captured output is limited to standalone collector statistics and process basenames; no ETL.
+$watcher = Join-Path (Split-Path $PSScriptRoot -Parent) 'Etw\Watch-ShadowCopyReads.ps1'
 $marker = 'ParanoidPlus-ETW-' + [guid]::NewGuid().ToString() + '.dat'
 $livePath = Join-Path $Volume $marker
 $expectedBytes = 65536
@@ -190,7 +190,7 @@ try {
     }
     Write-Host "PASS: live control produced no matching alert; snapshot read attributed to PID $PID; completed bytes $actual."
     if ($VerifyInstalledMonitor) {
-        # The installed process runs independently of the marker-filtered prototype.
+        # The installed process runs independently of the marker-filtered standalone collector.
         # Include rotated logs; match only this reader and the exact snapshot device.
         $monitorLines = @()
         foreach ($path in @($monitorLog, "$monitorLog.1", "$monitorLog.2", "$monitorLog.3")) {
@@ -237,7 +237,7 @@ finally {
         if ($child -and -not $child.HasExited) {
             # Let the collector finish its bounded session and stop its own ETW logger.
             if (-not $child.WaitForExit(($duration + 15) * 1000)) {
-                Write-Warning 'Collector may still be running. Check the prototype session before stopping it manually.'
+                Write-Warning 'Collector may still be running. Check the standalone collector session before stopping it manually.'
             }
         }
         if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout | Write-Host }

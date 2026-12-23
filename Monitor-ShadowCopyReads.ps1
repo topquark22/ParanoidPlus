@@ -16,28 +16,25 @@ $installDir = Join-Path $env:LOCALAPPDATA 'ParanoidPlus'
 $logDir = Join-Path $installDir 'Logs'
 $stateDir = Join-Path $installDir 'State'
 $etwDir = Join-Path $PSScriptRoot 'Etw'
-if (-not (Test-Path -LiteralPath $etwDir -PathType Container)) {
-    $etwDir = Join-Path $PSScriptRoot 'experimental'
-}
 
-# Compile together in a fresh Windows PowerShell host (the prototype loads only
+# Compile together in a fresh Windows PowerShell host (the standalone collector loads only
 # the shared decoder in its own independent host).
 try {
-    if (-not ('ParanoidPlus.Experimental.ShadowCopyEtw' -as [type])) {
+    if (-not ('ParanoidPlus.Etw.ShadowCopyEtw' -as [type])) {
         Add-Type -Path @(
             (Join-Path $etwDir 'ShadowCopyEtw.cs'),
             (Join-Path $etwDir 'ShadowCopyReadMonitor.cs')
         )
     }
     if ($StopOrphan) {
-        [ParanoidPlus.Experimental.ShadowCopyEtw]::StopOrphanedMonitorSession()
+        [ParanoidPlus.Etw.ShadowCopyEtw]::StopOrphanedMonitorSession()
         return
     }
 
     . (Join-Path $etwDir 'Test-KernelFileSchema.ps1')
     Test-KernelFileSchema
     if ($SelfTest) {
-        [ParanoidPlus.Experimental.ShadowCopyEtw]::MonitorSelfTest()
+        [ParanoidPlus.Etw.ShadowCopyEtw]::MonitorSelfTest()
         return
     }
 }
@@ -52,4 +49,4 @@ catch {
     throw
 }
 
-[ParanoidPlus.Experimental.ShadowCopyEtw]::RunPersistent($logDir, $stateDir)
+[ParanoidPlus.Etw.ShadowCopyEtw]::RunPersistent($logDir, $stateDir)

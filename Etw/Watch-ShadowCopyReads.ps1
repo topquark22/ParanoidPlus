@@ -11,20 +11,20 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not [Environment]::Is64BitProcess) {
-    throw 'Use 64-bit Windows PowerShell for this prototype.'
+    throw 'Use 64-bit Windows PowerShell for the standalone collector.'
 }
 
 . (Join-Path $PSScriptRoot 'Test-KernelFileSchema.ps1')
 
 Test-KernelFileSchema
 
-if (-not ('ParanoidPlus.Experimental.ShadowCopyEtw' -as [type])) {
+if (-not ('ParanoidPlus.Etw.ShadowCopyEtw' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'ShadowCopyEtw.cs')
 }
 
 if ($SelfTest) {
-    [ParanoidPlus.Experimental.ShadowCopyEtw]::SelfTest()
+    [ParanoidPlus.Etw.ShadowCopyEtw]::SelfTest()
     return
 }
 
-[ParanoidPlus.Experimental.ShadowCopyEtw]::Run($DurationSeconds, $MarkerName)
+[ParanoidPlus.Etw.ShadowCopyEtw]::Run($DurationSeconds, $MarkerName)
