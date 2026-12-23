@@ -58,6 +58,9 @@ try {
     $arguments = '-NoProfile -NonInteractive -File "{0}" -DurationSeconds {1} -MarkerName "{2}"' -f $watcher, $duration, $marker
     $child = Start-Process -FilePath $powershell -ArgumentList $arguments -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    # Cache the process handle before exit; Start-Process otherwise may return a null ExitCode.
+    $childHandle = $child.Handle
+    if ($null -eq $childHandle -or $childHandle -eq [IntPtr]::Zero) { throw 'Could not obtain the collector process handle.' }
 
     $ready = $false
     $deadline = (Get-Date).AddSeconds(45)
@@ -89,7 +92,10 @@ try {
     if ($shadowBytes -ne $expectedBytes) { throw 'Unexpected snapshot test file size.' }
     Write-Host "Snapshot control: $shadowBytes bytes read. Waiting for the collector to finish..."
     if (-not $child.WaitForExit(($duration + 15) * 1000)) { throw 'Collector did not stop within its expected duration.' }
-    if ($child.ExitCode -ne 0) { throw "Collector exited with code $($child.ExitCode)." }
+    $child.WaitForExit() # Ensure redirected output has finished draining.
+    $exitCode = $child.ExitCode
+    if ($null -eq $exitCode) { throw 'Collector exited, but its exit code could not be retrieved.' }
+    if ($exitCode -ne 0) { throw "Collector exited with code $exitCode." }
 
     $lines = @(Get-Content -LiteralPath $stdout)
     if (-not ($lines | Where-Object { $_ -match '^SUMMARY ' })) { throw 'Missing collector summary.' }
