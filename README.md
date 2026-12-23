@@ -276,7 +276,14 @@ The event includes the recorded requester process, user account, snapshot ID, so
 
 The cursor is initialized to the current Security log position on first installation and preserved on upgrades. A per-user mutex prevents parallel task instances from processing the same records concurrently. Every new matching event is logged before any popup is displayed; if several arrive together, the popup shows the latest one and the number logged. A visible dialog requires the interactive Windows desktop.
 
-Every creation event is logged. The ETW test may suppress the creation sound and popup for its exact one-shot snapshot GUID; this does not suppress any read alerts. There is no general shadow-copy creation whitelist. A WMI/CIM request may be attributed to `WmiPrvSE.exe` instead of the initiating application, so the recorded executable is not always the original caller. A creation event does not establish that anyone accessed or transmitted snapshot data. Native COM/C++ requester coverage has not yet been independently tested.
+Every creation event is logged, including whitelisted events. The creation sound and popup are suppressed only for the following narrowly scoped rules:
+
+- The ETW test registers an exact one-shot snapshot GUID.
+- The installing user's Windows System Protection GUI (`SystemPropertiesProtection.exe`): the Event 8222 requester must match the exact Windows System32 executable path, the current user's SID and the Microsoft Software Shadow Copy provider. The executable must also have a valid Microsoft Windows OS signature on disk; unknown or unverifiable requesters still alert.
+
+These rules do not suppress any shadow copy read alerts. In particular, Windows Update, other automatic restore-point requesters and general-purpose WMI or service-host processes are not blanket-whitelisted. The System Protection rule identifies a known requester, not the intent of the operation or the integrity of a running process.
+
+A WMI/CIM request may be attributed to `WmiPrvSE.exe` instead of the initiating application, so the recorded executable is not always the original caller. A creation event does not establish that anyone accessed or transmitted snapshot data. Native COM/C++ requester coverage has not yet been independently tested.
 
 To check creation events manually (not the current snapshot inventory):
 
@@ -304,6 +311,8 @@ From an elevated Windows PowerShell prompt in the repository, after installing P
 ```
 
 Specify a local NTFS test volume explicitly; prefer a disposable volume if available. This creates a real local snapshot through WMI/CIM (not a System Restore point), so it consumes shadow storage and Windows may reclaim older snapshots if storage is exhausted. No snapshot files are opened or transferred. The test waits for the matching Event 8222 and the ParanoidPlus log entry, then removes only the snapshot it created by its exact ID. Check the audible alert and popup manually.
+
+To test the System Protection whitelist, create a restore point using the Windows System Protection GUI as the installing user. When an Event 8222 is emitted for the verified System32 executable, its entry in `ShadowCopy.log` should say `Whitelisted: Yes` and `Whitelist Match: Windows System Protection (Microsoft-signed SystemPropertiesProtection.exe)`, without the creation sound or popup. System Restore may decline to create a new restore point; do not change its creation-frequency policy just to test this rule. The generic WMI/CIM test above must still log `Whitelisted: No` and produce the normal alert.
 
 The WMI/CIM creation test on Windows 11 Pro produced Event 8222, but deletion of that test snapshot produced no VSSAudit event. Deletion, exposure and network transfer are not detected by the creation monitor.
 
