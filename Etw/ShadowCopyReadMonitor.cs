@@ -59,6 +59,7 @@ namespace ParanoidPlus.Etw {
                     if (RemoveOrphan()) sink.Log("RECOVERY Stopped orphaned monitor ETW session.");
                     RunCore(0, "", MonitorSessionName, MonitorSessionGuid, sink.StopRequested,
                         sink.Output, sink.Read, sink.Tick);
+                    sink.FlushReadAlerts();
                     sink.Status("Stopped", "");
                     sink.Log("STOP Monitor stopped.");
                 }
@@ -102,6 +103,82 @@ namespace ParanoidPlus.Etw {
             }
         }
 
+        // Fixed window measured from the first alert-worthy report. The log
+        // is independent of this batch; its totals are only notification summaries.
+        private sealed class ReadAlertBatch {
+            internal const long WindowMs = 2000;
+            internal const int GroupLimit = 128;
+            internal readonly long Opened;
+            internal readonly List<ReadTotal> Groups = new List<ReadTotal>();
+            private readonly Dictionary<string, ReadTotal> byKey = new Dictionary<string, ReadTotal>();
+            internal ulong Reports, Reads, Requested, Actual, OmittedReports;
+            internal long FirstReadTime;
+
+            internal ReadAlertBatch(long now) { Opened = now; }
+            internal bool Due(long now) { return now - Opened >= WindowMs; }
+
+            internal void Add(string key, ReadTotal total) {
+                Reports++;
+                Reads += total.Count;
+                Requested += total.Requested;
+                Actual += total.Actual;
+                if (FirstReadTime == 0 || total.First.Time < FirstReadTime)
+                    FirstReadTime = total.First.Time;
+
+                ReadTotal group;
+                if (!byKey.TryGetValue(key, out group)) {
+                    if (Groups.Count >= GroupLimit) {
+                        OmittedReports++;
+                        return;
+                    }
+                    group = new ReadTotal { First = total.First };
+                    byKey.Add(key, group);
+                    Groups.Add(group);
+                }
+                else if (total.First.Time < group.First.Time) group.First = total.First;
+                group.Count += total.Count;
+                group.Requested += total.Requested;
+                group.Actual += total.Actual;
+            }
+        }
+
+        private sealed class ReadAlerts {
+            private readonly AlertEpisodes episodes = new AlertEpisodes();
+            private ReadAlertBatch pending;
+
+            internal void Accept(ReadTotal total, long now, Action<ReadAlertBatch> deliver) {
+                Flush(now, false, deliver);
+                PendingRead read = total.First;
+                Identity identity = read.Identity;
+                string key = String.Format(CultureInfo.InvariantCulture, "{0}|{1}|{2}|{3}|{4}",
+                    read.Device, identity.Pid, identity.Start, identity.Source, read.HeaderPid);
+                bool due = episodes.Due(key, now);
+                if (pending == null && due) pending = new ReadAlertBatch(now);
+                // Include other reads during an open alert window, even if their
+                // own episode would not have warranted another notification.
+                if (pending != null) pending.Add(key, total);
+            }
+
+            internal void Flush(long now, bool force, Action<ReadAlertBatch> deliver) {
+                if (pending == null || (!force && !pending.Due(now))) return;
+                ReadAlertBatch batch = pending;
+                pending = null;
+                deliver(batch);
+            }
+
+            internal void Prune(long now) { episodes.Prune(now); }
+        }
+
+        private static ReadTotal AlertTestRead(string device, uint pid, ulong bytes) {
+            return new ReadTotal {
+                First = new PendingRead {
+                    Device = device, Time = DateTime.UtcNow.ToFileTimeUtc(), HeaderPid = pid,
+                    Identity = new Identity { Pid = pid, Start = 0, Source = "IssuingThread", Image = "test.exe" }
+                },
+                Count = 1, Requested = bytes, Actual = bytes
+            };
+        }
+
         public static void MonitorSelfTest() {
             SelfTest();
             AlertEpisodes episodes = new AlertEpisodes();
@@ -115,7 +192,41 @@ namespace ParanoidPlus.Etw {
             Assert(episodes.Due("device|pid|start", 331000), "continuous reminder");
             episodes.Prune(361000);
             Assert(episodes.Due("device|pid|start", 361001), "expired episode alerts");
-            Console.WriteLine("MONITOR SELF-TEST PASS: alert episodes, identity separation and reminders.");
+            ReadAlerts readAlerts = new ReadAlerts();
+            List<ReadAlertBatch> batches = new List<ReadAlertBatch>();
+            Action<ReadAlertBatch> deliver = delegate(ReadAlertBatch batch) { batches.Add(batch); };
+            ReadTotal first = AlertTestRead("HarddiskVolumeShadowCopy1", 100, 10);
+            ReadTotal second = AlertTestRead("HarddiskVolumeShadowCopy2", 200, 20);
+            readAlerts.Accept(first, 0, deliver);
+            readAlerts.Accept(second, 1000, deliver);
+            readAlerts.Accept(first, 1500, deliver);
+            readAlerts.Flush(1999, false, deliver);
+            Assert(batches.Count == 0, "no alert before fixed window closes");
+            readAlerts.Flush(2000, false, deliver);
+            Assert(batches.Count == 1 && batches[0].Groups.Count == 2 && batches[0].Reports == 3 &&
+                batches[0].Reads == 3 && batches[0].Requested == 40 && batches[0].Actual == 40 &&
+                batches[0].Groups[0].Actual == 20 && first.Actual == 10, "coalesced identities, repeated reads and totals");
+            readAlerts.Accept(first, 2001, deliver);
+            readAlerts.Flush(4001, false, deliver);
+            Assert(batches.Count == 1, "same episode does not open another window");
+            readAlerts.Accept(AlertTestRead("HarddiskVolumeShadowCopy3", 300, 30), 4002, deliver);
+            readAlerts.Accept(first, 4003, deliver);
+            readAlerts.Accept(AlertTestRead("HarddiskVolumeShadowCopy4", 400, 40), 6002, deliver);
+            Assert(batches.Count == 2 && batches[1].Groups.Count == 2 && batches[1].Actual == 40,
+                "deadline closes previous batch; active read included");
+            readAlerts.Flush(6002, true, deliver);
+            readAlerts.Flush(6002, true, deliver);
+            Assert(batches.Count == 3 && batches[2].Groups.Count == 1 && batches[2].Actual == 40,
+                "next window and shutdown flush exactly once");
+
+            ReadAlertBatch bounded = new ReadAlertBatch(0);
+            for (int i = 0; i < ReadAlertBatch.GroupLimit + 2; i++)
+                bounded.Add(i.ToString(CultureInfo.InvariantCulture), first);
+            Assert(bounded.Groups.Count == ReadAlertBatch.GroupLimit && bounded.OmittedReports == 2 &&
+                bounded.Reports == (ulong)ReadAlertBatch.GroupLimit + 2 &&
+                bounded.Actual == ((ulong)ReadAlertBatch.GroupLimit + 2) * first.Actual,
+                "alert cap preserves total counts and bytes");
+            Console.WriteLine("MONITOR SELF-TEST PASS: alert episodes, identity separation, reminders and fixed-window consolidation.");
         }
 
         private sealed class MonitorSink {
@@ -124,7 +235,7 @@ namespace ParanoidPlus.Etw {
             private readonly string logPath, statusPath, stopPath;
             private readonly object logGate = new object();
             private readonly Stopwatch clock = Stopwatch.StartNew();
-            private readonly AlertEpisodes episodes = new AlertEpisodes();
+            private readonly ReadAlerts readAlerts = new ReadAlerts();
             private readonly BlockingCollection<string> sounds = new BlockingCollection<string>(32);
             private readonly BlockingCollection<string> popups = new BlockingCollection<string>(32);
             private long lastHeartbeat = -10000, lastHealthAlert = -300000;
@@ -181,8 +292,9 @@ namespace ParanoidPlus.Etw {
             internal bool StopRequested() { return File.Exists(stopPath); }
             internal void Tick(string summary) {
                 long now = clock.ElapsedMilliseconds;
+                readAlerts.Flush(now, false, DeliverReadAlert);
                 if (now - lastHeartbeat < 10000) return;
-                episodes.Prune(now);
+                readAlerts.Prune(now);
                 Status("Running", summary);
                 lastHeartbeat = now;
             }
@@ -200,20 +312,53 @@ namespace ParanoidPlus.Etw {
             }
 
             internal void Read(ReadTotal total, string line) {
+                // Write every original READ line before making any alert decision.
                 Log(line);
-                PendingRead read = total.First;
-                Identity identity = read.Identity;
-                string key = String.Format(CultureInfo.InvariantCulture, "{0}|{1}|{2}|{3}|{4}",
-                    read.Device, identity.Pid, identity.Start, identity.Source, read.HeaderPid);
-                if (!episodes.Due(key, clock.ElapsedMilliseconds)) return;
-                string label = "Kind=Read Snapshot=" + read.Device + " PID=" + identity.Pid;
-                string start = identity.Start == 0 ? "Unknown" : DateTime.FromFileTimeUtc(identity.Start).ToString("o", CultureInfo.InvariantCulture);
-                string message = String.Format(CultureInfo.InvariantCulture,
-                    "Completed volume shadow copy read detected.\n\nUTC: {0}\nSnapshot: {1}\nPID: {2}\nImage: {3}\nProcess start (UTC): {4}\nAttribution: {5}\nReads: {6}\nRequested bytes: {7}\nCompleted bytes: {8}\n\nThis is kernel I/O, not proof of data transfer.",
-                    DateTime.FromFileTimeUtc(read.Time).ToString("o", CultureInfo.InvariantCulture),
-                    read.Device, identity.Pid, identity.Image, start, identity.Source,
-                    total.Count, total.Requested, total.Actual);
-                Alert(label, message);
+                readAlerts.Accept(total, clock.ElapsedMilliseconds, DeliverReadAlert);
+            }
+
+            internal void FlushReadAlerts() {
+                readAlerts.Flush(clock.ElapsedMilliseconds, true, DeliverReadAlert);
+            }
+
+            private void DeliverReadAlert(ReadAlertBatch batch) {
+                const int PopupGroupLimit = 8;
+                string id = Guid.NewGuid().ToString("D");
+                string label = String.Format(CultureInfo.InvariantCulture,
+                    "Kind=Read Batch={0} Groups={1} Reports={2} Reads={3} Requested={4} Actual={5} OmittedReports={6}",
+                    id, batch.Groups.Count, batch.Reports, batch.Reads, batch.Requested, batch.Actual, batch.OmittedReports);
+                StringBuilder message = new StringBuilder();
+                message.AppendFormat(CultureInfo.InvariantCulture,
+                    "Completed volume shadow copy reads detected.\n\nFirst read (UTC): {0}\nReports: {1}   Reads: {2}\nRequested bytes: {3}   Completed bytes: {4}\n",
+                    DateTime.FromFileTimeUtc(batch.FirstReadTime).ToString("o", CultureInfo.InvariantCulture),
+                    batch.Reports, batch.Reads, batch.Requested, batch.Actual);
+                for (int i = 0; i < batch.Groups.Count && i < PopupGroupLimit; i++) {
+                    ReadTotal group = batch.Groups[i];
+                    PendingRead read = group.First;
+                    Identity identity = read.Identity;
+                    string start = identity.Start == 0 ? "Unknown" : DateTime.FromFileTimeUtc(identity.Start).ToString("o", CultureInfo.InvariantCulture);
+                    message.AppendFormat(CultureInfo.InvariantCulture,
+                        "\n{0} | PID {1} | {2}\nAttribution: {3} (header PID {4}) | Start UTC: {5}\nReads: {6} | Requested: {7} | Completed: {8} bytes\n",
+                        read.Device, identity.Pid, identity.Image, identity.Source, read.HeaderPid, start,
+                        group.Count, group.Requested, group.Actual);
+                }
+                if (batch.Groups.Count > PopupGroupLimit)
+                    message.AppendFormat(CultureInfo.InvariantCulture, "\n{0} additional groups are listed in the alert log.", batch.Groups.Count - PopupGroupLimit);
+                if (batch.OmittedReports != 0)
+                    message.AppendFormat(CultureInfo.InvariantCulture, "\n{0} additional reports exceeded the alert group limit; see the original READ records.", batch.OmittedReports);
+                message.Append("\n\nThis is kernel I/O, not proof of data transfer.");
+
+                // One queue operation per modality and batch, never per member.
+                Alert(label, message.ToString());
+                foreach (ReadTotal group in batch.Groups) {
+                    PendingRead read = group.First;
+                    Identity identity = read.Identity;
+                    string start = identity.Start == 0 ? "Unknown" : DateTime.FromFileTimeUtc(identity.Start).ToString("o", CultureInfo.InvariantCulture);
+                    Log(String.Format(CultureInfo.InvariantCulture,
+                        "ALERT-MEMBER Batch={0} Snapshot={1} PID={2} HeaderPID={3} Attribution={4} ProcessStartUtc={5} Image={6} Reads={7} Requested={8} Actual={9}",
+                        id, read.Device, identity.Pid, read.HeaderPid, identity.Source, start, identity.Image,
+                        group.Count, group.Requested, group.Actual));
+                }
             }
 
             private void Alert(string label, string message) {

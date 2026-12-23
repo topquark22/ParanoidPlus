@@ -28,8 +28,10 @@ The test removes only the snapshot it created and its marker file in `finally`. 
 
 To also verify the installed persistent monitor's log and queued audible/popup
 notifications, use `-VerifyInstalledMonitor` with the same controlled test after
-installing v1.5. The test continues to use a separate standalone collector session. To test
-the production assembly and its alert suppression rules without tracing, run
+installing the current version. The test matches the reader to an
+`ALERT-MEMBER` record and verifies a single queued sound and popup for that batch. The test continues to use a separate standalone collector session. To test
+the production assembly and its alert suppression and two-second consolidation
+window without tracing, run
 `.\Monitor-ShadowCopyReads.ps1 -SelfTest` from a fresh elevated PowerShell host.
 
 ## Manual observation

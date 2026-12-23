@@ -198,15 +198,26 @@ try {
         }
         $target = '\bSnapshot=' + [regex]::Escape($device) + '\s+PID=' + $PID + '\b'
         [uint64]$monitorActual = 0
-        $queued = $false
+        $alertCounts = @{}
+        $queuedBatches = @{}
+        $memberBatches = @{}
         foreach ($line in $monitorLines) {
-            if ($line -notmatch '^(\S+) (READ|ALERT) ' -or $line -notmatch $target) { continue }
-            # Re-match after the target test, which overwrites $Matches.
-            if ($line -match '^(\S+) (READ|ALERT) ') {
-                $loggedAt = [DateTimeOffset]::Parse($Matches[1]).UtcDateTime
-                $kind = $Matches[2]
-            }
+            if ($line -notmatch '^(\S+) (READ|ALERT|ALERT-MEMBER) ') { continue }
+            $loggedAt = [DateTimeOffset]::Parse($Matches[1]).UtcDateTime
+            $kind = $Matches[2]
             if ($loggedAt -lt $liveReadStart.AddSeconds(-1)) { continue }
+            if ($kind -eq 'ALERT') {
+                if ($loggedAt -ge $snapshotReadStart.AddSeconds(-1) -and
+                    $line -match '\bKind=Read Batch=([0-9a-f-]+)\b') {
+                    $batchId = $Matches[1]
+                    $alertCounts[$batchId] = 1 + [int]$alertCounts[$batchId]
+                    if ($line -match '\bSoundQueued=True PopupQueued=True\b') {
+                        $queuedBatches[$batchId] = $true
+                    }
+                }
+                continue
+            }
+            if ($line -notmatch $target) { continue }
             if ($kind -eq 'READ' -and $line -match '\bFirstReadUtc=(\S+)') {
                 $firstRead = [DateTimeOffset]::Parse($Matches[1]).UtcDateTime
                 if ($firstRead -lt $liveReadStart.AddSeconds(-1)) { continue }
@@ -217,15 +228,18 @@ try {
                     $monitorActual += [uint64]$Matches[1]
                 }
             }
-            elseif ($kind -eq 'ALERT' -and $loggedAt -ge $snapshotReadStart.AddSeconds(-1) -and
-                $line -match '\bSoundQueued=True PopupQueued=True\b') {
-                $queued = $true
+            elseif ($kind -eq 'ALERT-MEMBER' -and $loggedAt -ge $snapshotReadStart.AddSeconds(-1) -and
+                $line -match '\bBatch=([0-9a-f-]+)\b') {
+                $memberBatches[$Matches[1]] = $true
             }
         }
-        if ($monitorActual -lt $expectedBytes -or -not $queued) {
-            throw "Installed monitor verification failed: completed bytes $monitorActual; sound and popup queued: $queued."
+        $matchedBatches = @($memberBatches.Keys | Where-Object {
+            $alertCounts[$_] -eq 1 -and $queuedBatches.ContainsKey($_)
+        })
+        if ($monitorActual -lt $expectedBytes -or $matchedBatches.Count -eq 0) {
+            throw "Installed monitor verification failed: completed bytes $monitorActual; matching queued alert batches: $($matchedBatches.Count)."
         }
-        Write-Host "INSTALLED MONITOR PASS: $monitorActual completed bytes for $device, PID $PID; sound and popup queued."
+        Write-Host "INSTALLED MONITOR PASS: $monitorActual completed bytes for $device, PID $PID; $($matchedBatches.Count) matching alert batch(es), each with one sound and popup queued."
         Write-Host 'Confirm that you heard the read alert and saw its desktop dialog.'
     }
     if ($actual -ne $expectedBytes) {

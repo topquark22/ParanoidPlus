@@ -330,13 +330,23 @@ local paths; redact identifying details before sharing logs. Logs rotate at 10 M
 with three retained archives. The status file includes a heartbeat (every ten
 seconds), state, process ID and loss/correlation counters.
 
-The first confirmed read for each device/process identity triggers a distinct
-1200/700/1200 Hz audible alert and a topmost popup. Further reads still log; new
-activity after 30 seconds of inactivity or sustained activity after five minutes
-alerts again. Separate bounded sound and popup queues keep dialogs from blocking
-tracing. Queue overflow and notification failures are logged. Correlation resets
-and trace loss also generate rate-limited coverage warnings. No read whitelist is
-applied, including for snapshots created by the test script.
+The first confirmed read for each device/process identity is eligible for an
+alert; new activity after 30 seconds of inactivity or sustained activity after
+five minutes is eligible again. Eligible reports open a fixed two-second
+notification window which includes subsequent read reports, even from other
+processes or snapshot devices. At the end of the window, the next collector poll
+queues one distinct 1200/700/1200 Hz audible alert and one topmost popup summarizing
+the reads, identities and completed bytes. All original `READ` records are still
+written immediately and separately, regardless of alert consolidation.
+
+Each read notification is logged once as `ALERT Kind=Read Batch=...`, with
+`ALERT-MEMBER` records linked by batch ID. The popup displays up to eight identity
+groups; the alert log retains up to 128 groups per batch, with counts for omitted
+reports. Every underlying `READ` record remains in the read log. Separate bounded
+sound and popup queues keep dialogs from blocking tracing. Queue overflow and
+notification failures are logged. Correlation resets and trace loss also generate
+separate rate-limited coverage warnings. No read whitelist is applied, including
+for snapshots created by the test script.
 
 This is an interactive logon monitor, not a boot-time service. There is no coverage
 before logon or while stopped, and a stale heartbeat is not healthy even if it says
@@ -357,7 +367,7 @@ From elevated 64-bit Windows PowerShell in the repository:
 As above, use a test volume with sufficient shadow storage; the test creates and
 deletes its own real snapshot. It verifies the standalone collector's negative
 and positive controls and checks the installed read monitor's matching logged
-completed bytes and queued notifications. Confirm the audible alert and popup
+completed bytes and its matching consolidated alert batch. Confirm the audible alert and popup
 yourself. The test snapshot's creation alert alone is whitelisted.
 
 Check the monitor heartbeat at any time:
