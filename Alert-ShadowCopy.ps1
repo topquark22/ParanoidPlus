@@ -35,6 +35,41 @@ function Get-TestWhitelistMatch {
     }
 }
 
+# Only suppress creation notifications from the installing user's genuine
+# Windows System Protection executable, never a general-purpose VSS broker.
+function Get-SystemProtectionWhitelistMatch {
+    param($Record)
+
+    try {
+        if ($Record.Id -ne 8222 -or $Record.ProviderName -ne 'VSSAudit' -or
+            $Record.Properties.Count -ne 10) { return }
+
+        $expectedPath = Join-Path ([Environment]::SystemDirectory) 'SystemPropertiesProtection.exe'
+        $imagePath = [string]$Record.Properties[3].Value
+        if (-not [string]::Equals($imagePath, $expectedPath, [StringComparison]::OrdinalIgnoreCase)) { return }
+
+        $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ([string]$Record.Properties[0].Value -ne $userSid) { return }
+
+        $providerId = [guid]::Empty
+        if (-not [guid]::TryParse([string]$Record.Properties[6].Value, [ref]$providerId) -or
+            $providerId -ne [guid]'b5946137-7b9f-4925-af80-51abd60b20d5') { return }
+
+        # Verify the file at the exact system path, including catalog signatures.
+        # A missing, unsigned, untrusted or non-Microsoft file must still alert.
+        $signature = Get-AuthenticodeSignature -LiteralPath $expectedPath -ErrorAction Stop
+        if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or
+            -not $signature.IsOSBinary) { return }
+        if ($signature.SignerCertificate.Subject -notmatch '(?i)(?:^|,\s*)O=Microsoft Corporation(?:,|$)') { return }
+
+        return 'Windows System Protection (Microsoft-signed SystemPropertiesProtection.exe)'
+    }
+    catch {
+        # Unknown or unverifiable requesters must still produce an alert.
+        return
+    }
+}
+
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
 
@@ -105,9 +140,12 @@ try {
         if ($testRegistrationReady) {
             $testToken = Get-TestWhitelistMatch -Record $record
         }
-        $whitelisted = if ($testToken) { 'Yes' } else { 'No' }
+        $systemProtectionMatch = Get-SystemProtectionWhitelistMatch -Record $record
+        $whitelisted = if ($testToken -or $systemProtectionMatch) { 'Yes' } else { 'No' }
         $whitelistMatch = if ($testToken) {
             'ETW collector test snapshot ' + [System.IO.Path]::GetFileNameWithoutExtension($testToken)
+        } elseif ($systemProtectionMatch) {
+            $systemProtectionMatch
         } else { 'None' }
 
         # Preserve the original VSS audit details without relying on localized field labels.
@@ -136,7 +174,7 @@ $details
         Add-Content -Path $logFile -Value $entry -Encoding UTF8 -ErrorAction Stop
         Set-Content -Path $idFile -Value $record.RecordId -ErrorAction Stop
 
-        if ($testToken) {
+        if ($whitelisted -eq 'Yes') {
             continue
         }
 

@@ -62,7 +62,16 @@ try {
     if (-not $logged) {
         throw 'ParanoidPlus did not log the test snapshot within the timeout.'
     }
-    Write-Host 'ParanoidPlus logged the test snapshot. Verify the two-tone alert and warning dialog.'
+    # The WMI/CIM creation test must not be suppressed by the System Protection rule.
+    $entry = (Get-Content -LiteralPath $logFile -Raw) -split '(?m)^={60}\r?$' |
+        Where-Object {
+            $_ -match ('(?m)^EventRecordID: ' + $auditEvent.RecordId + '\r?$') -and
+            $_ -match [regex]::Escape($shadowGuid)
+        } | Select-Object -Last 1
+    if (-not $entry -or $entry -notmatch '(?m)^Whitelisted: No\r?$') {
+        throw 'The generic WMI/CIM snapshot creation was unexpectedly whitelisted.'
+    }
+    Write-Host 'ParanoidPlus logged the test snapshot without whitelisting. Verify the two-tone alert and warning dialog.'
 }
 finally {
     if ($shadowId) {
