@@ -56,7 +56,10 @@ namespace ParanoidPlus.Etw {
                 MonitorSink sink = new MonitorSink(logDir, stateDir);
                 try {
                     sink.Status("Starting", "");
-                    if (RemoveOrphan()) sink.Log("RECOVERY Stopped orphaned monitor ETW session.");
+                    if (RemoveOrphan()) {
+                        sink.Log("RECOVERY Stopped orphaned monitor ETW session.");
+                        sink.MonitorFailure("The previous monitoring session was interrupted. An orphaned ETW session was removed and monitoring is restarting.");
+                    }
                     RunCore(0, "", MonitorSessionName, MonitorSessionGuid, sink.StopRequested,
                         sink.Output, sink.Read, sink.Tick);
                     sink.FlushReadAlerts();
@@ -226,7 +229,8 @@ namespace ParanoidPlus.Etw {
                 bounded.Reports == (ulong)ReadAlertBatch.GroupLimit + 2 &&
                 bounded.Actual == ((ulong)ReadAlertBatch.GroupLimit + 2) * first.Actual,
                 "alert cap preserves total counts and bytes");
-            Console.WriteLine("MONITOR SELF-TEST PASS: alert episodes, identity separation, reminders and fixed-window consolidation.");
+            MonitorSink.TestNotificationPolicy();
+            Console.WriteLine("MONITOR SELF-TEST PASS: alert episodes, identity separation, reminders, fixed-window consolidation and notification policy.");
         }
 
         private sealed class MonitorSink {
@@ -236,20 +240,25 @@ namespace ParanoidPlus.Etw {
             private readonly object logGate = new object();
             private readonly Stopwatch clock = Stopwatch.StartNew();
             private readonly ReadAlerts readAlerts = new ReadAlerts();
-            private readonly BlockingCollection<string> sounds = new BlockingCollection<string>(32);
-            private readonly BlockingCollection<string> popups = new BlockingCollection<string>(32);
-            private long lastHeartbeat = -10000, lastHealthAlert = -300000;
+            private sealed class Notification {
+                internal string Message;
+                internal bool Failure;
+            }
+            private readonly BlockingCollection<Notification> sounds = new BlockingCollection<Notification>(32);
+            private readonly BlockingCollection<Notification> popups = new BlockingCollection<Notification>(32);
+            private long lastHeartbeat = -10000;
             private readonly int pid = Process.GetCurrentProcess().Id;
 
             [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
             private static extern int MessageBoxW(IntPtr window, string text, string caption, uint type);
 
-            internal MonitorSink(string logDir, string stateDir) {
+            internal MonitorSink(string logDir, string stateDir, bool startWorkers = true) {
                 Directory.CreateDirectory(logDir);
                 Directory.CreateDirectory(stateDir);
                 logPath = Path.Combine(logDir, "ShadowCopyRead.log");
                 statusPath = Path.Combine(stateDir, "ShadowCopyRead.status");
                 stopPath = Path.Combine(stateDir, "ShadowCopyRead.stop");
+                if (!startWorkers) return; // self-test: exercise the real queues without showing dialogs
                 Thread sound = new Thread(delegate() { Deliver(sounds, false); });
                 Thread popup = new Thread(delegate() { Deliver(popups, true); });
                 sound.IsBackground = true;
@@ -300,15 +309,13 @@ namespace ParanoidPlus.Etw {
             }
 
             internal void Output(string line) {
+                // Correlation resets (including ETW loss) are diagnostic only.
+                // Fatal collector errors propagate to the host's failure handler.
                 Log(line);
-                if (line.StartsWith("WARNING ", StringComparison.Ordinal)) {
-                    long now = clock.ElapsedMilliseconds;
-                    if (now - lastHealthAlert >= 300000) {
-                        lastHealthAlert = now;
-                        Alert("Kind=Coverage", "Shadow-copy read monitoring coverage degraded.\n\n" + line +
-                            "\n\nInspect ShadowCopyRead.log and the monitor status.");
-                    }
-                }
+            }
+
+            internal void MonitorFailure(string message) {
+                Alert("Kind=MonitorFailure", message + "\n\nInspect ShadowCopyRead.log and the monitor status.", true);
             }
 
             internal void Read(ReadTotal total, string line) {
@@ -361,19 +368,25 @@ namespace ParanoidPlus.Etw {
                 }
             }
 
-            private void Alert(string label, string message) {
-                bool soundQueued = sounds.TryAdd(label);
-                bool popupQueued = popups.TryAdd(message);
+            private void Alert(string label, string message, bool failure = false) {
+                Notification notice = new Notification { Message = message, Failure = failure };
+                bool soundQueued = sounds.TryAdd(notice);
+                bool popupQueued = popups.TryAdd(notice);
                 Log("ALERT " + label + " SoundQueued=" + soundQueued + " PopupQueued=" + popupQueued);
                 if (!soundQueued || !popupQueued) Log("WARNING Alert queue full; notification dropped. " + label);
             }
 
-            private void Deliver(BlockingCollection<string> queue, bool popup) {
-                foreach (string item in queue.GetConsumingEnumerable()) {
+            private void Deliver(BlockingCollection<Notification> queue, bool popup) {
+                foreach (Notification item in queue.GetConsumingEnumerable()) {
                     try {
                         if (popup) {
-                            if (MessageBoxW(IntPtr.Zero, item, "ParanoidPlus - Shadow Copy Read", 0x00050030) == 0)
+                            string title = item.Failure ? "ParanoidPlus - Monitor Failure" : "ParanoidPlus - Shadow Copy Read";
+                            if (MessageBoxW(IntPtr.Zero, item.Message, title, 0x00050030) == 0)
                                 throw new InvalidOperationException("MessageBoxW failed: " + Marshal.GetLastWin32Error());
+                        }
+                        else if (item.Failure) {
+                            Console.Beep(700, 350);
+                            Console.Beep(700, 350);
                         }
                         else {
                             Console.Beep(1200, 250);
@@ -385,6 +398,34 @@ namespace ParanoidPlus.Etw {
                         try { Log("WARNING " + (popup ? "Popup" : "Sound") + " failed: " + ex.Message); }
                         catch (Exception) { /* A failing disk must not kill the alert worker. */ }
                     }
+                }
+            }
+
+            internal static void TestNotificationPolicy() {
+                string dir = Path.Combine(Path.GetTempPath(), "ParanoidPlus-monitor-test-" + Guid.NewGuid().ToString("N"));
+                MonitorSink sink = new MonitorSink(dir, dir, false);
+                try {
+                    const string reset = "WARNING Correlation reset; coverage degraded. LastReason=FileObjectLimit";
+                    const string lost = "WARNING Correlation reset; coverage degraded. LastReason=TraceLoss";
+                    sink.Output(reset);
+                    sink.Output(lost);
+                    Assert(sink.sounds.Count == 0 && sink.popups.Count == 0, "resets and trace loss are silent");
+                    sink.Read(AlertTestRead("HarddiskVolumeShadowCopy1", 100, 10), "READ synthetic test report");
+                    sink.FlushReadAlerts();
+                    Notification sound, popup;
+                    Assert(sink.sounds.TryTake(out sound) && !sound.Failure &&
+                        sink.popups.TryTake(out popup) && !popup.Failure, "read still queues sound and popup");
+                    sink.MonitorFailure("Synthetic monitor failure");
+                    Assert(sink.sounds.TryTake(out sound) && sound.Failure &&
+                        sink.popups.TryTake(out popup) && popup.Failure, "failure queues distinct sound and popup");
+                    string log = File.ReadAllText(sink.logPath);
+                    Assert(log.Contains(reset) && log.Contains(lost) && log.Contains("READ synthetic test report") &&
+                        log.Contains("ALERT Kind=Read") && log.Contains("ALERT Kind=MonitorFailure") &&
+                        !log.Contains("ALERT Kind=Coverage"), "diagnostics and READ records retained independently of alerts");
+                }
+                finally {
+                    sink.Finish();
+                    Directory.Delete(dir, true);
                 }
             }
 

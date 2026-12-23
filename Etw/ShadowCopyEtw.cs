@@ -307,8 +307,12 @@ namespace ParanoidPlus.Etw {
             internal ulong Count, Requested, Actual;
         }
 
+        private enum ResetReason {
+            FileObjectLimit, FileKeyLimit, PendingReadLimit, ReadTotalLimit, UnsupportedEvent, TraceLoss, Count
+        }
+
         private sealed class Correlator {
-            private const int Limit = 16384;
+            internal const int Limit = 16384;
             private static readonly long PendingLifetime = TimeSpan.FromSeconds(30).Ticks;
             private readonly string marker;
             private readonly Func<uint, uint, long, Identity> resolve;
@@ -319,23 +323,48 @@ namespace ParanoidPlus.Etw {
             private readonly object gate = new object();
             private uint eventsLost, buffersLost;
             private ulong events, matched, completed, failedOrEmpty, invalid, abandoned, resets, unsupported;
+            private readonly ulong[] resetReasons = new ulong[(int)ResetReason.Count];
+            private ResetReason lastResetReason;
+            private ushort lastUnsupportedId;
+            private byte lastUnsupportedVersion;
+            private string lastUnsupportedError = "None";
 
             internal Correlator(string marker, Func<uint, uint, long, Identity> resolver) {
                 this.marker = marker;
                 this.resolve = resolver;
             }
 
-            private void Reset() {
+            private void Reset(ResetReason reason) {
                 objects.Clear(); keys.Clear(); pending.Clear(); totals.Clear(); resets++;
+                resetReasons[(int)reason]++;
+                lastResetReason = reason;
             }
-            internal void Unsupported() {
-                lock (gate) { unsupported++; Reset(); }
+            internal void Unsupported(ushort id, byte version, string errorType) {
+                lock (gate) {
+                    unsupported++;
+                    lastUnsupportedId = id;
+                    lastUnsupportedVersion = version;
+                    lastUnsupportedError = errorType;
+                    Reset(ResetReason.UnsupportedEvent);
+                }
+            }
+            private string ResetDetails() {
+                if (resets == 0) return "";
+                return String.Format(CultureInfo.InvariantCulture,
+                    "LastReason={0} FileObjectLimitResets={1} FileKeyLimitResets={2} PendingReadLimitResets={3} ReadTotalLimitResets={4} UnsupportedEventResets={5} TraceLossResets={6} LastUnsupportedId={7} LastUnsupportedVersion={8} LastUnsupportedError={9}",
+                    lastResetReason, resetReasons[(int)ResetReason.FileObjectLimit], resetReasons[(int)ResetReason.FileKeyLimit],
+                    resetReasons[(int)ResetReason.PendingReadLimit], resetReasons[(int)ResetReason.ReadTotalLimit],
+                    resetReasons[(int)ResetReason.UnsupportedEvent], resetReasons[(int)ResetReason.TraceLoss],
+                    lastUnsupportedId, lastUnsupportedVersion, lastUnsupportedError);
             }
             internal void Accept(FileEvent e, uint headerPid, long time) {
                 lock (gate) {
                     events++;
-                    if (objects.Count >= Limit || keys.Count >= Limit || pending.Count >= Limit || totals.Count >= Limit)
-                        Reset(); // bounded memory, fail closed instead of leaving stale correlations
+                    // Bounded memory: fail closed instead of leaving stale correlations.
+                    if (objects.Count >= Limit) Reset(ResetReason.FileObjectLimit);
+                    else if (keys.Count >= Limit) Reset(ResetReason.FileKeyLimit);
+                    else if (pending.Count >= Limit) Reset(ResetReason.PendingReadLimit);
+                    else if (totals.Count >= Limit) Reset(ResetReason.ReadTotalLimit);
                     if (e.Id != 24 && e.Irp != 0 && pending.Remove(e.Irp)) abandoned++;
                     switch (e.Id) {
                         case 10:
@@ -395,14 +424,15 @@ namespace ParanoidPlus.Etw {
                 }
             }
 
-            internal List<ReadTotal> Drain(uint lost, uint lostBuffers, out bool lossChanged, out ulong resetCount) {
+            internal List<ReadTotal> Drain(uint lost, uint lostBuffers, out bool lossChanged, out ulong resetCount, out string resetDetails) {
                 lock (gate) {
                     lossChanged = lost != eventsLost || lostBuffers != buffersLost;
                     if (lossChanged) {
                         eventsLost = lost; buffersLost = lostBuffers;
-                        Reset(); // discard the uncertain interval and stale pointer mappings
+                        Reset(ResetReason.TraceLoss); // discard the uncertain interval and stale pointer mappings
                     }
                     resetCount = resets;
+                    resetDetails = ResetDetails();
                     long cutoff = DateTime.UtcNow.ToFileTimeUtc() - PendingLifetime;
                     List<ulong> expired = new List<ulong>();
                     foreach (KeyValuePair<ulong, PendingRead> pair in pending)
@@ -428,26 +458,30 @@ namespace ParanoidPlus.Etw {
 
         private static void Receive(IntPtr record, Correlator correlator) {
             // An exception must never escape a managed callback into ProcessTrace.
+            ushort id = 0;
+            byte version = 0;
             try {
                 Native.EventRecord e = (Native.EventRecord)Marshal.PtrToStructure(record, typeof(Native.EventRecord));
                 if (e.ProviderId != FileProvider || e.Id < 10 || e.Id > 25) return;
+                id = e.Id; version = e.Version;
                 int width = (e.HeaderFlags & 0x40) != 0 ? 8 : ((e.HeaderFlags & 0x20) != 0 ? 4 : 0);
                 Payload payload = new Payload { Data = e.UserData, Length = e.UserDataLength, PointerSize = width };
                 if (e.TimeStamp <= 0 || e.TimeStamp > MaxFileTime)
                     throw new InvalidDataException("Invalid ETW timestamp.");
                 correlator.Accept(Decode(e.Id, e.Version, payload), e.ProcessId, e.TimeStamp);
             }
-            catch (Exception) { correlator.Unsupported(); }
+            catch (Exception ex) { correlator.Unsupported(id, version, ex.GetType().Name); }
         }
 
         private static void Report(Correlator correlator, Native.TraceProperties properties, ref ulong lastReset, Action<string> output, Action<ReadTotal, string> onRead) {
             bool lost;
             ulong resets;
+            string resetDetails;
             List<ReadTotal> totals = correlator.Drain(properties.EventsLost, properties.RealTimeBuffersLost,
-                out lost, out resets);
+                out lost, out resets, out resetDetails);
             if (lost || resets != lastReset) {
-                output(String.Format(CultureInfo.InvariantCulture, "WARNING Correlation reset; coverage degraded. EventsLost={0} RealTimeBuffersLost={1} Resets={2}",
-                    properties.EventsLost, properties.RealTimeBuffersLost, resets));
+                output(String.Format(CultureInfo.InvariantCulture, "WARNING Correlation reset; coverage degraded. EventsLost={0} RealTimeBuffersLost={1} Resets={2} {3}",
+                    properties.EventsLost, properties.RealTimeBuffersLost, resets, resetDetails));
                 lastReset = resets;
             }
             foreach (ReadTotal total in totals) {
@@ -583,7 +617,8 @@ namespace ParanoidPlus.Etw {
         private static List<ReadTotal> TestDrain(Correlator c, uint eventsLost) {
             bool loss;
             ulong resets;
-            return c.Drain(eventsLost, 0, out loss, out resets);
+            string resetDetails;
+            return c.Drain(eventsLost, 0, out loss, out resets, out resetDetails);
         }
 
         public static void SelfTest() {
@@ -664,7 +699,29 @@ namespace ParanoidPlus.Etw {
             Assert(TestDrain(c, 1).Count == 0, "loss discards uncertain totals");
             c.Accept(read, 123, now); c.Accept(complete, 4, now + 1);
             Assert(TestDrain(c, 1).Count == 0, "loss invalidates cached mappings");
-            Console.WriteLine("SELF-TEST PASS: layout, payload versions, correlation, control, failure, reuse and loss.");
+            // Exercise the same reporting path used by the standalone and persistent collectors.
+            Correlator bounded = new Correlator(marker, delegate(uint pid, uint tid, long time) {
+                return new Identity { Pid = pid, Start = now - 1, Source = "Test", Image = "test.exe" };
+            });
+            for (int i = 1; i <= Correlator.Limit; i++)
+                bounded.Accept(new FileEvent { Id = 12, FileObject = (ulong)i }, 4, now);
+            bounded.Accept(opened, 111, now);
+            List<string> warnings = new List<string>();
+            ulong lastReset = 0;
+            Native.TraceProperties properties = new Native.TraceProperties();
+            Report(bounded, properties, ref lastReset, warnings.Add, null);
+            Assert(warnings.Count == 1 && warnings[0].Contains("LastReason=FileObjectLimit") &&
+                warnings[0].Contains("FileObjectLimitResets=1"), "capacity reset reason");
+            bounded.Unsupported(15, 2, "InvalidDataException");
+            properties.EventsLost = 1;
+            Report(bounded, properties, ref lastReset, warnings.Add, null);
+            Assert(warnings.Count == 2 && warnings[1].Contains("UnsupportedEventResets=1") &&
+                warnings[1].Contains("TraceLossResets=1") && warnings[1].Contains("LastReason=TraceLoss") &&
+                warnings[1].Contains("LastUnsupportedId=15 LastUnsupportedVersion=2 LastUnsupportedError=InvalidDataException"),
+                "all reset causes retained between polls");
+            Report(bounded, properties, ref lastReset, warnings.Add, null);
+            Assert(warnings.Count == 2, "no duplicate reset diagnostic");
+            Console.WriteLine("SELF-TEST PASS: layout, payload versions, correlation, control, failure, reuse, loss and reset diagnostics.");
         }
     }
 }

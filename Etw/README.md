@@ -30,8 +30,8 @@ To also verify the installed persistent monitor's log and queued audible/popup
 notifications, use `-VerifyInstalledMonitor` with the same controlled test after
 installing the current version. The test matches the reader to an
 `ALERT-MEMBER` record and verifies a single queued sound and popup for that batch. The test continues to use a separate standalone collector session. To test
-the production assembly and its alert suppression and two-second consolidation
-window without tracing, run
+the production assembly, alert suppression, two-second consolidation
+window and silent reset/monitor-failure notification policy without tracing, run
 `.\Monitor-ShadowCopyReads.ps1 -SelfTest` from a fresh elevated PowerShell host.
 
 ## Manual observation
@@ -40,7 +40,7 @@ window without tracing, run
 .\Etw\Watch-ShadowCopyReads.ps1 -DurationSeconds 60
 ```
 
-When `READY` appears, the collector runs until the specified duration (1–600 seconds) expires. `-MarkerName` optionally limits results to one exact test filename in a snapshot. `READ` lines are interval deltas, not lifetime totals; they contain the device identifier, PID, event-header PID, attribution source, process creation time, executable basename, first issuing TID, I/O count, requested bytes, completed bytes, success status and first request timestamp. They omit filenames, full executable paths, kernel pointers, file contents and command lines. `SUMMARY` reports counts and coverage diagnostics. A `WARNING` means correlation coverage has degraded; absence of a read report is not evidence of absence of snapshot access.
+When `READY` appears, the collector runs until the specified duration (1–600 seconds) expires. `-MarkerName` optionally limits results to one exact test filename in a snapshot. `READ` lines are interval deltas, not lifetime totals; they contain the device identifier, PID, event-header PID, attribution source, process creation time, executable basename, first issuing TID, I/O count, requested bytes, completed bytes, success status and first request timestamp. They omit filenames, full executable paths, kernel pointers, file contents and command lines. `SUMMARY` reports counts and coverage diagnostics. A correlation-reset `WARNING` means coverage has degraded; absence of a read report is not evidence of absence of snapshot access. In the persistent monitor, these warnings are log-only, even when trace-loss counters increase. They do not trigger sound or popup alerts.
 
 The collector owns a dedicated real-time trace session called `ParanoidPlus-VssEtw-Prototype`. It refuses to replace a pre-existing session. On normal exit it stops only the session it created. If the hosting PowerShell process crashes or is killed, the ETW session could survive it. Check only the named session:
 
@@ -60,7 +60,7 @@ The collector decodes the observed manifest schemas (IDs 10/11/24 version 0, 12�
 
 For version 1, the collector attempts to resolve the issuing TID to its owner PID while the thread is still available. It checks the thread and process creation times against the ETW request timestamp to reduce reuse errors. `Attribution=IssuingThread` means the owner process was validated this way; `HeaderContext` means only the event-header PID's process creation time could be validated. `Unresolved*` means identity could not be verified. The version 0 pointer-sized thread field is not treated as a Win32 TID. No query of the completion event's PID is used for attribution.
 
-Pending requests expire after 30 seconds. Maps and aggregates are bounded. The collector polls ETW's `EventsLost` and `RealTimeBuffersLost` counters, reports degradation, and clears mappings, pending IRPs and uncertain interval totals when loss changes, parsing fails or a capacity limit is reached. This is a conservative collector, not proof of per-event loss-free or complete attribution.
+Pending requests expire after 30 seconds. Maps and aggregates are bounded. The collector polls ETW's `EventsLost` and `RealTimeBuffersLost` counters, reports degradation, and clears mappings, pending IRPs and uncertain interval totals when loss changes, parsing fails or a capacity limit is reached. A reset warning includes `LastReason` and cumulative reset counts for each of the four table limits, unsupported events and trace loss. If an event caused a decoding or processing exception, the warning also includes the last event ID, version and exception type (not its payload or message). Multiple resets between reporting polls are reflected in the cumulative counts. This is a conservative collector, not proof of per-event loss-free or complete attribution.
 
 Limitations and further validation:
 

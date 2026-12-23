@@ -353,25 +353,44 @@ Each read notification is logged once as `ALERT Kind=Read Batch=...`, with
 groups; the alert log retains up to 128 groups per batch, with counts for omitted
 reports. Every underlying `READ` record remains in the read log. Separate bounded
 sound and popup queues keep dialogs from blocking tracing. Queue overflow and
-notification failures are logged. Correlation resets and trace loss also generate
-separate rate-limited coverage warnings. No read whitelist is applied, including
-for snapshots created by the test script.
+notification failures are logged. Correlation resets (including ETW trace loss)
+produce silent coverage warnings in the log, with the last reset reason and
+cumulative counts by cause. These warnings are not evidence of malicious activity,
+but a reset can leave already-open handles untracked. A genuine monitor failure
+dispatches a best-effort notification with two distinct 700 Hz beeps and
+a `ParanoidPlus - Monitor Failure` popup. The task can restart without waiting
+for the failure popup to be dismissed. Restarting after finding an orphaned
+monitor session also queues a monitor-failure notification. No read whitelist
+is applied, including for snapshots created by the test script.
 
 This is an interactive logon monitor, not a boot-time service. There is no coverage
 before logon or while stopped, and a stale heartbeat is not healthy even if it says
 `Running`. Upgrades and uninstall request orderly shutdown, disable/stop the task
 and recover its named ETW session only after acquiring the monitor mutex and
 validating the session GUID. Unexpected task failures are eligible for restart.
-A second interactive user cannot run another instance of the same machine-wide session.
+A forcibly killed process cannot notify on its own; the recovery alert depends
+on the monitor restarting and detecting its orphaned trace session. These
+notifications are not an independent watchdog, and a process or desktop failure
+can prevent delivery. A second interactive user cannot run another instance of
+the same machine-wide session.
 
 ### Testing the installed read monitor
 
 From elevated 64-bit Windows PowerShell in the repository:
 
 ```powershell
+.\Monitor-ShadowCopyReads.ps1 -SelfTest
 .\Install.ps1
 .\test\Test-ShadowCopyReadCollector.ps1 -Volume C:\ -VerifyInstalledMonitor
 ```
+
+The self-test simulates correlation resets and verifies that they are logged
+without queuing alerts, while read and monitor-failure notifications still
+queue their separate sound and popup. It does not create a snapshot, start
+tracing or display the simulated alerts. To preview the actual failure
+notification without affecting the monitor, run
+`.\Monitor-ShadowCopyReads.ps1 -FailureNotification`; the message is a test
+preview when invoked this way, not an indication of a failure.
 
 As above, use a test volume with sufficient shadow storage; the test creates and
 deletes its own real snapshot. It verifies the standalone collector's negative
