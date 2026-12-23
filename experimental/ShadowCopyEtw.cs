@@ -9,8 +9,8 @@ using System.Text;
 using System.Threading;
 
 namespace ParanoidPlus.Experimental {
-    // Standalone, bounded-duration prototype. No raw events or file names are saved.
-    public static class ShadowCopyEtw {
+    // Shared prototype and persistent collector. No raw events or file names are saved.
+    public static partial class ShadowCopyEtw {
         public const string SessionName = "ParanoidPlus-VssEtw-Prototype";
         private static readonly Guid FileProvider = new Guid("EDD08927-9CC4-4E65-B970-C2560FB5C289");
         private static readonly long MaxFileTime = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc).ToFileTimeUtc();
@@ -111,7 +111,7 @@ namespace ParanoidPlus.Experimental {
                 }
             }
 
-            internal static IntPtr Properties() {
+            internal static IntPtr Properties(Guid sessionGuid) {
                 int size = Marshal.SizeOf(typeof(TraceProperties));
                 int total = size + 2 * 1025;
                 IntPtr memory = Marshal.AllocHGlobal(total);
@@ -119,6 +119,7 @@ namespace ParanoidPlus.Experimental {
                     Marshal.Copy(new byte[total], 0, memory, total);
                     TraceProperties p = new TraceProperties();
                     p.Wnode.BufferSize = (uint)total;
+                    p.Wnode.Guid = sessionGuid;
                     p.Wnode.ClientContext = 1; // QPC; ProcessTrace converts timestamps to FILETIME.
                     p.Wnode.Flags = 0x00020000; // WNODE_FLAG_TRACED_GUID
                     p.BufferSize = 64; // KiB per buffer
@@ -138,9 +139,13 @@ namespace ParanoidPlus.Experimental {
             }
 
             internal static uint Control(ulong session, uint operation, out TraceProperties properties) {
-                IntPtr memory = Properties();
+                return Control(session, null, operation, out properties);
+            }
+
+            internal static uint Control(ulong session, string name, uint operation, out TraceProperties properties) {
+                IntPtr memory = Properties(Guid.Empty);
                 try {
-                    uint result = ControlTraceW(session, null, memory, operation);
+                    uint result = ControlTraceW(session, name, memory, operation);
                     properties = (TraceProperties)Marshal.PtrToStructure(memory, typeof(TraceProperties));
                     return result;
                 }
@@ -435,14 +440,14 @@ namespace ParanoidPlus.Experimental {
             catch (Exception) { correlator.Unsupported(); }
         }
 
-        private static void Report(Correlator correlator, Native.TraceProperties properties, ref ulong lastReset) {
+        private static void Report(Correlator correlator, Native.TraceProperties properties, ref ulong lastReset, Action<string> output, Action<ReadTotal, string> onRead) {
             bool lost;
             ulong resets;
             List<ReadTotal> totals = correlator.Drain(properties.EventsLost, properties.RealTimeBuffersLost,
                 out lost, out resets);
             if (lost || resets != lastReset) {
-                Console.WriteLine("WARNING Correlation reset; coverage degraded. EventsLost={0} RealTimeBuffersLost={1} Resets={2}",
-                    properties.EventsLost, properties.RealTimeBuffersLost, resets);
+                output(String.Format(CultureInfo.InvariantCulture, "WARNING Correlation reset; coverage degraded. EventsLost={0} RealTimeBuffersLost={1} Resets={2}",
+                    properties.EventsLost, properties.RealTimeBuffersLost, resets));
                 lastReset = resets;
             }
             foreach (ReadTotal total in totals) {
@@ -450,18 +455,24 @@ namespace ParanoidPlus.Experimental {
                 Identity identity = read.Identity;
                 string start = identity.Start == 0 ? "Unknown" : DateTime.FromFileTimeUtc(identity.Start).ToString("o", CultureInfo.InvariantCulture);
                 string readTime = DateTime.FromFileTimeUtc(read.Time).ToString("o", CultureInfo.InvariantCulture);
-                Console.WriteLine("READ Snapshot={0} PID={1} HeaderPID={2} Attribution={3} ProcessStartUtc={4} Image={5} FirstIssuingTID={6} Reads={7} Requested={8} Actual={9} Status=0x00000000 FirstReadUtc={10}",
+                string line = String.Format(CultureInfo.InvariantCulture, "READ Snapshot={0} PID={1} HeaderPID={2} Attribution={3} ProcessStartUtc={4} Image={5} FirstIssuingTID={6} Reads={7} Requested={8} Actual={9} Status=0x00000000 FirstReadUtc={10}",
                     read.Device, identity.Pid, read.HeaderPid, identity.Source, start, identity.Image,
                     read.IssuingTid, total.Count, total.Requested, total.Actual, readTime);
+                if (onRead == null) output(line); else onRead(total, line);
             }
-            Console.Out.Flush();
         }
 
         public static void Run(int durationSeconds, string marker) {
-            Native.CheckLayout();
             if (durationSeconds < 1 || durationSeconds > 600) throw new ArgumentOutOfRangeException("durationSeconds");
             if (!String.IsNullOrEmpty(marker) && (Path.GetFileName(marker) != marker || marker.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
                 throw new ArgumentException("Marker must be a filename, not a path.", "marker");
+            RunCore(durationSeconds, marker, SessionName, Guid.Empty, null,
+                delegate(string line) { Console.WriteLine(line); Console.Out.Flush(); }, null, null);
+        }
+
+        private static void RunCore(int durationSeconds, string marker, string sessionName, Guid sessionGuid,
+            Func<bool> stopRequested, Action<string> output, Action<ReadTotal, string> onRead, Action<string> tick) {
+            Native.CheckLayout();
             Correlator correlator = new Correlator(marker, ResolveIdentity);
             ulong session = 0, consumer = Native.InvalidTrace;
             ulong lastReset = 0;
@@ -477,17 +488,17 @@ namespace ParanoidPlus.Experimental {
             };
             Native.RecordCallback callback = delegate(IntPtr record) { Receive(record, correlator); };
             Native.TraceProperties finalProperties = new Native.TraceProperties();
-            Console.CancelKeyPress += cancelHandler;
+            if (stopRequested == null) Console.CancelKeyPress += cancelHandler;
             try {
-                IntPtr properties = Native.Properties();
+                IntPtr properties = Native.Properties(sessionGuid);
                 try {
-                    uint result = Native.StartTraceW(out session, SessionName, properties);
-                    if (result == 183) throw new InvalidOperationException("Prototype session already exists. Do not stop it unless you have verified it is orphaned.");
+                    uint result = Native.StartTraceW(out session, sessionName, properties);
+                    if (result == 183) throw new InvalidOperationException("ETW session already exists. Do not stop it unless you have verified it is orphaned.");
                     Check(result, "StartTraceW"); ownSession = true;
                 }
                 finally { Marshal.FreeHGlobal(properties); }
 
-                loggerName = Marshal.StringToHGlobalUni(SessionName);
+                loggerName = Marshal.StringToHGlobalUni(sessionName);
                 Native.TraceLogfile logfile = new Native.TraceLogfile();
                 logfile.LoggerName = loggerName;
                 logfile.ProcessTraceMode = 0x10000100; // EVENT_RECORD | REAL_TIME (not RAW_TIMESTAMP)
@@ -510,13 +521,15 @@ namespace ParanoidPlus.Experimental {
                 worker.Start();
                 workerStarted = true;
                 Stopwatch clock = Stopwatch.StartNew();
-                Console.WriteLine("READY Session={0} DurationSeconds={1} RawETL=False", SessionName, durationSeconds);
-                Console.Out.Flush();
-                while (!cancel.WaitOne(1000) && clock.Elapsed.TotalSeconds < durationSeconds) {
+                output(String.Format(CultureInfo.InvariantCulture, "READY Session={0} DurationSeconds={1} RawETL=False", sessionName, durationSeconds));
+                if (tick != null) tick(correlator.Summary());
+                while (!cancel.WaitOne(1000) && (durationSeconds == 0 || clock.Elapsed.TotalSeconds < durationSeconds)
+                    && (stopRequested == null || !stopRequested())) {
                     if (!worker.IsAlive) throw new InvalidOperationException("ProcessTrace exited before the collector stopped.", workerException ?? new Win32Exception((int)workerStatus));
                     Native.TraceProperties current;
                     Check(Native.Control(session, Native.Query, out current), "ControlTraceW QUERY");
-                    Report(correlator, current, ref lastReset);
+                    Report(correlator, current, ref lastReset, output, onRead);
+                    if (tick != null) tick(correlator.Summary());
                 }
             }
             finally {
@@ -524,21 +537,21 @@ namespace ParanoidPlus.Experimental {
                     if (ownSession) {
                         uint status = Native.Control(session, Native.Stop, out finalProperties);
                         stopped = status == 0;
-                        if (!stopped) Console.WriteLine("WARNING Failed to stop owned session. Win32={0}", status);
+                        if (!stopped) output("WARNING Failed to stop owned session. Win32=" + status);
                     }
                     if (workerStarted && !worker.Join(10000)) {
                         closeStatus = Native.CloseTrace(consumer); closed = true;
-                        if (!worker.Join(5000)) Console.WriteLine("WARNING ETW consumer did not terminate promptly.");
+                        if (!worker.Join(5000)) output("WARNING ETW consumer did not terminate promptly.");
                     }
                     if (consumer != Native.InvalidTrace && !closed) closeStatus = Native.CloseTrace(consumer);
                     // ERROR_CTX_CLOSE_PENDING is expected if ProcessTrace is still unwinding.
                     if (closeStatus != 0 && !(closed && closeStatus == 7007))
-                        Console.WriteLine("WARNING CloseTrace failed. Win32={0}", closeStatus);
-                    if (stopped && (worker == null || !worker.IsAlive)) Report(correlator, finalProperties, ref lastReset);
-                    Console.WriteLine(correlator.Summary());
+                        output("WARNING CloseTrace failed. Win32=" + closeStatus);
+                    if (stopped && (worker == null || !worker.IsAlive)) Report(correlator, finalProperties, ref lastReset, output, onRead);
+                    output(correlator.Summary());
                 }
                 finally {
-                    Console.CancelKeyPress -= cancelHandler;
+                    if (stopRequested == null) Console.CancelKeyPress -= cancelHandler;
                     cancel.Dispose();
                     if (loggerName != IntPtr.Zero && (worker == null || !worker.IsAlive)) Marshal.FreeHGlobal(loggerName);
                     GC.KeepAlive(callback);

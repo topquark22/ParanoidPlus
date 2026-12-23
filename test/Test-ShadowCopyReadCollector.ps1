@@ -3,7 +3,8 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [ValidatePattern('^[a-zA-Z]:\\$')] [string] $Volume
+    [Parameter(Mandatory)] [ValidatePattern('^[a-zA-Z]:\\$')] [string] $Volume,
+    [switch] $VerifyInstalledMonitor
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,6 +27,19 @@ $fileCreated = $false
 $workspaceCreated = $false
 $duration = 25
 $readerPattern = '^READ .*\bPID=' + $PID + '\b'
+
+if ($VerifyInstalledMonitor) {
+    $monitorDir = Join-Path $env:LOCALAPPDATA 'ParanoidPlus'
+    $monitorLog = Join-Path $monitorDir 'Logs\ShadowCopyRead.log'
+    $monitorStatus = Join-Path $monitorDir 'State\ShadowCopyRead.status'
+    $status = @(Get-Content -LiteralPath $monitorStatus -ErrorAction SilentlyContinue)
+    $updated = $status | Where-Object { $_ -like 'UpdatedUtc=*' } | Select-Object -First 1
+    if ((Get-ScheduledTask -TaskName 'Shadow Copy Read Monitor' -TaskPath '\' -ErrorAction SilentlyContinue).State -ne 'Running' -or
+        $status -notcontains 'State=Running' -or -not $updated -or
+        [DateTimeOffset]::Parse($updated.Substring(11)).UtcDateTime -lt [DateTime]::UtcNow.AddSeconds(-30)) {
+        throw 'Installed read monitor is not running with a fresh heartbeat. Run Install.ps1 first.'
+    }
+}
 
 try {
     New-Item -ItemType Directory -Path $workspace | Out-Null
@@ -123,6 +137,7 @@ try {
     }
     if (-not $ready -or $child.HasExited) { throw 'Collector did not become ready.' }
 
+    $liveReadStart = [DateTime]::UtcNow
     $liveBytes = [System.IO.File]::ReadAllBytes($livePath).Length
     if ($liveBytes -ne $expectedBytes) { throw 'Unexpected live test file size.' }
     Write-Host "Live control: $liveBytes bytes read. Waiting for collector output..."
@@ -174,6 +189,45 @@ try {
         throw 'Collector reported degraded coverage; the test is inconclusive.'
     }
     Write-Host "PASS: live control produced no matching alert; snapshot read attributed to PID $PID; completed bytes $actual."
+    if ($VerifyInstalledMonitor) {
+        # The installed process runs independently of the marker-filtered prototype.
+        # Include rotated logs; match only this reader and the exact snapshot device.
+        $monitorLines = @()
+        foreach ($path in @($monitorLog, "$monitorLog.1", "$monitorLog.2", "$monitorLog.3")) {
+            if (Test-Path -LiteralPath $path) { $monitorLines += @(Get-Content -LiteralPath $path -Tail 10000) }
+        }
+        $target = '\bSnapshot=' + [regex]::Escape($device) + '\s+PID=' + $PID + '\b'
+        [uint64]$monitorActual = 0
+        $queued = $false
+        foreach ($line in $monitorLines) {
+            if ($line -notmatch '^(\S+) (READ|ALERT) ' -or $line -notmatch $target) { continue }
+            # Re-match after the target test, which overwrites $Matches.
+            if ($line -match '^(\S+) (READ|ALERT) ') {
+                $loggedAt = [DateTimeOffset]::Parse($Matches[1]).UtcDateTime
+                $kind = $Matches[2]
+            }
+            if ($loggedAt -lt $liveReadStart.AddSeconds(-1)) { continue }
+            if ($kind -eq 'READ' -and $line -match '\bFirstReadUtc=(\S+)') {
+                $firstRead = [DateTimeOffset]::Parse($Matches[1]).UtcDateTime
+                if ($firstRead -lt $liveReadStart.AddSeconds(-1)) { continue }
+                if ($firstRead -lt $snapshotReadStart.AddSeconds(-1)) {
+                    throw 'FAIL: installed monitor reported a matching snapshot read during the live-only control.'
+                }
+                if ($line -match '\bAttribution=IssuingThread\b' -and $line -match '\bActual=(\d+)\b') {
+                    $monitorActual += [uint64]$Matches[1]
+                }
+            }
+            elseif ($kind -eq 'ALERT' -and $loggedAt -ge $snapshotReadStart.AddSeconds(-1) -and
+                $line -match '\bSoundQueued=True PopupQueued=True\b') {
+                $queued = $true
+            }
+        }
+        if ($monitorActual -lt $expectedBytes -or -not $queued) {
+            throw "Installed monitor verification failed: completed bytes $monitorActual; sound and popup queued: $queued."
+        }
+        Write-Host "INSTALLED MONITOR PASS: $monitorActual completed bytes for $device, PID $PID; sound and popup queued."
+        Write-Host 'Confirm that you heard the read alert and saw its desktop dialog.'
+    }
     if ($actual -ne $expectedBytes) {
         Write-Host 'Observed additional completed I/O (e.g. read-ahead); this is not a network byte count.'
     }

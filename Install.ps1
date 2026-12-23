@@ -1,6 +1,10 @@
+#Requires -Version 5.1
 #Requires -RunAsAdministrator
 
 $ErrorActionPreference = 'Stop'
+if (-not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') {
+    throw 'Use 64-bit Windows PowerShell 5.1 to install ParanoidPlus.'
+}
 $installDir = Join-Path $env:LOCALAPPDATA 'ParanoidPlus'
 $logDir = Join-Path $installDir 'Logs'
 $stateDir = Join-Path $installDir 'State'
@@ -12,6 +16,9 @@ Write-Host "Installing Windows security monitoring for $env:USERDOMAIN\$env:USER
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+
+# Stop the previous persistent collector before replacing any of its files.
+& (Join-Path $sourceDir 'Stop-ShadowCopyReadMonitor.ps1') -InstallDir $installDir
 
 $remoteIdFile = Join-Path $stateDir 'RemoteLogon.lastid'
 if (-not (Test-Path $remoteIdFile)) {
@@ -40,11 +47,18 @@ $scriptNames = @(
     'Log-ServiceInstall.ps1',
     'Check-ShadowCopies.ps1',
     'Alert-ShadowCopy.ps1',
+    'Monitor-ShadowCopyReads.ps1',
     'Run-Hidden.vbs'
 )
 
 foreach ($name in $scriptNames) {
     Copy-Item (Join-Path $sourceDir $name) (Join-Path $installDir $name) -Force
+}
+
+$etwDir = Join-Path $installDir 'Etw'
+New-Item -ItemType Directory -Path $etwDir -Force | Out-Null
+foreach ($name in @('ShadowCopyEtw.cs', 'ShadowCopyReadMonitor.cs', 'Test-KernelFileSchema.ps1')) {
+    Copy-Item (Join-Path $sourceDir "experimental\$name") (Join-Path $etwDir $name) -Force
 }
 
 $whitelistPath = Join-Path $installDir 'ServiceWhitelist.txt'
@@ -159,6 +173,84 @@ Register-EventTask `
     -ScriptPath (Join-Path $installDir 'Alert-ShadowCopy.ps1') `
     -MultipleInstancesPolicy 'Parallel'
 
+# Track the actual PowerShell process, not the asynchronous VBS launcher.
+$monitorName = 'Shadow Copy Read Monitor'
+$escapedMonitorPath = [System.Security.SecurityElement]::Escape((Join-Path $installDir 'Monitor-ShadowCopyReads.ps1'))
+$escapedPowerShell = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+$escapedUserId = [System.Security.SecurityElement]::Escape($userId)
+$escapedAuthor = [System.Security.SecurityElement]::Escape("$env:USERDOMAIN\$env:USERNAME")
+$monitorXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>$escapedAuthor</Author>
+    <URI>\$monitorName</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$escapedUserId</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>10</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$escapedUserId</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$escapedPowerShell</Command>
+      <Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File &quot;$escapedMonitorPath&quot;</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+
+$statusPath = Join-Path $stateDir 'ShadowCopyRead.status'
+foreach ($name in @('ShadowCopyRead.stop', 'ShadowCopyRead.status')) {
+    $path = Join-Path $stateDir $name
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+}
+Register-ScheduledTask -TaskName $monitorName -TaskPath '\' -Xml $monitorXml -Force | Out-Null
+Start-ScheduledTask -TaskName $monitorName -TaskPath '\'
+Write-Host 'Waiting for the persistent ETW collector to become ready...'
+$deadline = (Get-Date).AddSeconds(90)
+$ready = $false
+while ((Get-Date) -lt $deadline) {
+    $status = @(Get-Content -LiteralPath $statusPath -ErrorAction SilentlyContinue)
+    if ($status -contains 'State=Running' -and (Get-ScheduledTask -TaskName $monitorName -TaskPath '\').State -eq 'Running') {
+        $ready = $true
+        break
+    }
+    if ($status -contains 'State=Faulted') { break }
+    Start-Sleep -Milliseconds 500
+}
+if (-not $ready) {
+    throw "Persistent read monitor not ready. Inspect $statusPath and $logDir\ShadowCopyRead.log. The scheduled task remains installed."
+}
+
 Write-Host
 Write-Host 'Installed:'
 Write-Host "  $installDir\Check-RemoteLogons.ps1   (manual check; no scheduled task)"
@@ -167,9 +259,12 @@ Write-Host "  $installDir\ServiceWhitelist.txt     (service alert whitelist)"
 Write-Host "  $logDir\RemoteLogon.log              (remote logon log)"
 Write-Host "  $logDir\ServiceInstall.log           (service installation log)"
 Write-Host "  $logDir\ShadowCopy.log               (shadow copy creation log)"
+Write-Host "  $logDir\ShadowCopyRead.log           (completed shadow copy reads)"
+Write-Host "  $statusPath   (read monitor heartbeat)"
 Write-Host '  Scheduled task: Remote Logon Alert'
 Write-Host '  Scheduled task: Service Install Logger'
 Write-Host '  Scheduled task: Shadow Copy Alert'
+Write-Host '  Scheduled task: Shadow Copy Read Monitor (running)'
 Write-Host
-Write-Host 'All scheduled tasks may run on battery and use Parallel multiple-instance handling.'
+Write-Host 'All tasks may run on battery. Event tasks use Parallel; the read monitor uses IgnoreNew.'
 Write-Host 'Open a new shell to inherit the persistent PATH change.'

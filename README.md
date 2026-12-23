@@ -1,12 +1,13 @@
 # ParanoidPlus
 
-ParanoidPlus is a small Windows monitoring toolkit for three things that are easy to miss during normal desktop use:
+ParanoidPlus is a small Windows monitoring toolkit for four things that are easy to miss during normal desktop use:
 
 - successful **Type 3 (Network)** and **Type 10 (RemoteInteractive/RDP)** logons;
 - installation of new Windows services, with extra attention given to service registrations that look unusual;
-- creation of volume shadow copies, including through the WMI/CIM interface.
+- creation of volume shadow copies, including through the WMI/CIM interface;
+- successful completed reads from volume shadow copies, using real-time kernel ETW.
 
-It is intentionally simple. ParanoidPlus uses Windows Event Logs, PowerShell, and Task Scheduler rather than installing a background agent of its own.
+It is intentionally simple. ParanoidPlus uses Windows Event Logs, PowerShell, Task Scheduler, and a small C# real-time ETW collector. It does not install a driver or Windows service.
 
 ## What it installs
 
@@ -25,7 +26,7 @@ Runtime data is kept in dedicated subdirectories:
 
 The installer adds the script directory to the current user's `PATH`.
 
-ParanoidPlus has five monitoring scripts:
+ParanoidPlus has six monitoring scripts:
 
 | File | Purpose |
 | --- | --- |
@@ -34,14 +35,16 @@ ParanoidPlus has five monitoring scripts:
 | `Log-ServiceInstall.ps1` | Invoked on Event 7045; skips whitelisted services, logs other service installations, and alerts when an installation meets suspicious heuristics. |
 | `Check-ShadowCopies.ps1` | Manual report of VSSAudit Event 8222 creation events since the last reboot, or all retained creation events with `-All`. |
 | `Alert-ShadowCopy.ps1` | Invoked on VSSAudit Event 8222; logs all new matching creation events and produces an audible warning and desktop dialog. |
+| `Monitor-ShadowCopyReads.ps1` | Persistent real-time ETW read monitor; logs completed reads and warns audibly and visually. |
 | `ServiceWhitelist.txt` | User-editable service-name whitelist; matching services are skipped entirely. |
 
-Three scheduled tasks are created:
+Four scheduled tasks are created:
 
 ```text
 Remote Logon Alert
 Service Install Logger
 Shadow Copy Alert
+Shadow Copy Read Monitor
 ```
 
 `Check-RemoteLogons.ps1` and `Check-ShadowCopies.ps1` are deliberately **not** scheduled tasks.
@@ -49,7 +52,7 @@ Shadow Copy Alert
 ## Installation
 
 1. Download or clone this repository.
-2. Open **Windows PowerShell as Administrator**.
+2. Open **64-bit Windows PowerShell 5.1 as Administrator**.
 3. From the repository directory, run:
 
 ```powershell
@@ -62,13 +65,14 @@ Set-ExecutionPolicy -Scope Process Bypass
 - creates `%LOCALAPPDATA%\ParanoidPlus` plus `Logs` and `State` subdirectories;
 - initializes the remote-logon and shadow-copy cursors on first install (without overwriting them on upgrades);
 - enables success auditing for Object Access > Audit Application Generated, using the audit subcategory GUID and leaving failure auditing unchanged;
-- copies the monitoring scripts there;
+- stops the previous read monitor and cleans up its dedicated ETW session before replacing files;
+- copies the monitoring scripts and ETW source there;
 - creates `ServiceWhitelist.txt` on first install without overwriting later local edits;
 - adds that directory to the user's persistent `PATH`;
-- sets the current user's PowerShell execution policy to `RemoteSigned`;
-- creates the `Remote Logon Alert`, `Service Install Logger`, and `Shadow Copy Alert` tasks;
+- creates the three event-driven tasks and the persistent `Shadow Copy Read Monitor` logon task;
+- starts the read monitor immediately and waits for its readiness heartbeat;
 - allows all tasks to run on battery power;
-- sets multiple-instance handling to `Parallel`, so an open alert dialog does not block a later event.
+- sets multiple-instance handling to `Parallel` for event tasks and `IgnoreNew` for the persistent monitor, with no execution time limit and up to ten failure restarts at one-minute intervals.
 
 The process-scoped `Bypass` used to launch the installer applies only to that PowerShell session.
 
@@ -272,7 +276,7 @@ The event includes the recorded requester process, user account, snapshot ID, so
 
 The cursor is initialized to the current Security log position on first installation and preserved on upgrades. A per-user mutex prevents parallel task instances from processing the same records concurrently. Every new matching event is logged before any popup is displayed; if several arrive together, the popup shows the latest one and the number logged. A visible dialog requires the interactive Windows desktop.
 
-Every creation event is logged and alerted; there is no shadow-copy whitelist in v1.4. A WMI/CIM request may be attributed to `WmiPrvSE.exe` instead of the initiating application, so the recorded executable is not always the original caller. A creation event does not establish that anyone accessed or transmitted snapshot data. Native COM/C++ requester coverage has not yet been independently tested.
+Every creation event is logged. The ETW test may suppress the creation sound and popup for its exact one-shot snapshot GUID; this does not suppress any read alerts. There is no general shadow-copy creation whitelist. A WMI/CIM request may be attributed to `WmiPrvSE.exe` instead of the initiating application, so the recorded executable is not always the original caller. A creation event does not establish that anyone accessed or transmitted snapshot data. Native COM/C++ requester coverage has not yet been independently tested.
 
 To check creation events manually (not the current snapshot inventory):
 
@@ -301,14 +305,80 @@ From an elevated Windows PowerShell prompt in the repository, after installing P
 
 Specify a local NTFS test volume explicitly; prefer a disposable volume if available. This creates a real local snapshot through WMI/CIM (not a System Restore point), so it consumes shadow storage and Windows may reclaim older snapshots if storage is exhausted. No snapshot files are opened or transferred. The test waits for the matching Event 8222 and the ParanoidPlus log entry, then removes only the snapshot it created by its exact ID. Check the audible alert and popup manually.
 
-The WMI/CIM creation test on Windows 11 Pro produced Event 8222, but deletion of that test snapshot produced no VSSAudit event. Deletion, exposure, file access, network transfer and ETW tracing are outside the scope of v1.4.
+The WMI/CIM creation test on Windows 11 Pro produced Event 8222, but deletion of that test snapshot produced no VSSAudit event. Deletion, exposure and network transfer are not detected by the creation monitor.
+
+## Volume shadow copy read monitoring (v1.5)
+
+The dedicated `Shadow Copy Read Monitor` task runs continuously while the installing
+administrator is signed in. It starts immediately after installation and at later
+logons, including on battery. It owns the real-time ETW session
+`ParanoidPlus-VssEtw-Monitor`; no raw ETL file is created. The shared C# decoder
+correlates Kernel-File Event 15 (read request) with Event 24 (operation completion),
+including successful positive completed bytes and, when available, the verified
+issuing-thread process identity. It does not need a preceding Event 8222.
+
+```text
+%LOCALAPPDATA%\ParanoidPlus\Logs\ShadowCopyRead.log
+%LOCALAPPDATA%\ParanoidPlus\State\ShadowCopyRead.status
+```
+
+Every confirmed interval is logged with UTC time, snapshot device number, PID,
+header PID, attribution confidence, process start time, executable basename,
+read count, requested bytes and actual completed bytes. File names, file contents,
+full executable paths and command lines are not logged. Error messages may contain
+local paths; redact identifying details before sharing logs. Logs rotate at 10 MiB
+with three retained archives. The status file includes a heartbeat (every ten
+seconds), state, process ID and loss/correlation counters.
+
+The first confirmed read for each device/process identity triggers a distinct
+1200/700/1200 Hz audible alert and a topmost popup. Further reads still log; new
+activity after 30 seconds of inactivity or sustained activity after five minutes
+alerts again. Separate bounded sound and popup queues keep dialogs from blocking
+tracing. Queue overflow and notification failures are logged. Correlation resets
+and trace loss also generate rate-limited coverage warnings. No read whitelist is
+applied, including for snapshots created by the test script.
+
+This is an interactive logon monitor, not a boot-time service. There is no coverage
+before logon or while stopped, and a stale heartbeat is not healthy even if it says
+`Running`. Upgrades and uninstall request orderly shutdown, disable/stop the task
+and recover its named ETW session only after acquiring the monitor mutex and
+validating the session GUID. Unexpected task failures are eligible for restart.
+A second interactive user cannot run another instance of the same machine-wide session.
+
+### Testing the installed read monitor
+
+From elevated 64-bit Windows PowerShell in the repository:
+
+```powershell
+.\Install.ps1
+.\test\Test-ShadowCopyReadCollector.ps1 -Volume C:\ -VerifyInstalledMonitor
+```
+
+As above, use a test volume with sufficient shadow storage; the test creates and
+deletes its own real snapshot. It verifies the independent prototype's negative
+and positive controls and checks the installed read monitor's matching logged
+completed bytes and queued notifications. Confirm the audible alert and popup
+yourself. The test snapshot's creation alert alone is whitelisted.
+
+Check the monitor heartbeat at any time:
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\ParanoidPlus\State\ShadowCopyRead.status"
+```
+
+See [the collector documentation](experimental/README.md) for attribution and
+coverage limitations. This detects observed completed kernel reads, not unique
+file bytes, raw-sector imaging, network transmission or proof of exfiltration.
+Cached I/O, aliases, missed name events, already-open handles, unverified process
+identity, memory mapped access, raw devices and trace loss may limit detection.
+Device numbers can be reused; they are not persistent snapshot GUIDs.
 
 ## Verify the scheduled tasks
 
 ```powershell
 Get-ScheduledTask |
     Where-Object {
-        $_.TaskName -in 'Remote Logon Alert','Service Install Logger','Shadow Copy Alert'
+        $_.TaskName -in 'Remote Logon Alert','Service Install Logger','Shadow Copy Alert','Shadow Copy Read Monitor'
     } |
     Select-Object TaskName,TaskPath,State
 ```
@@ -319,6 +389,7 @@ The expected Task Scheduler entries are:
 Remote Logon Alert
 Service Install Logger
 Shadow Copy Alert
+Shadow Copy Read Monitor
 ```
 
 There is no `Check-RemoteLogon`, `Check-ServiceCreation`, or `Check-ShadowCopies` task.
@@ -331,7 +402,7 @@ Run from an elevated PowerShell session:
 .\Uninstall.ps1
 ```
 
-The current uninstaller removes the three scheduled tasks but intentionally leaves the installed scripts, logs, user `PATH` entry, execution-policy setting, and application-generated auditing policy intact.
+The current uninstaller stops the read monitor and its dedicated trace session, removes all four scheduled tasks, but intentionally leaves the installed scripts, logs, user `PATH` entry, execution-policy setting, and application-generated auditing policy intact.
 
 ## Security model and limitations
 
@@ -357,10 +428,17 @@ Check-RemoteLogons.ps1
 Check-ShadowCopies.ps1
 Install.ps1
 Log-ServiceInstall.ps1
+Monitor-ShadowCopyReads.ps1
+Stop-ShadowCopyReadMonitor.ps1
 ServiceWhitelist.txt
 Uninstall.ps1
 README.md
 test\Test-RemoteLogonAlert.ps1
 test\Test-ServiceInstallAlert.ps1
 test\Test-ShadowCopyAlert.ps1
+test\Test-ShadowCopyReadCollector.ps1
+experimental\ShadowCopyEtw.cs
+experimental\ShadowCopyReadMonitor.cs
+experimental\Test-KernelFileSchema.ps1
+experimental\Watch-ShadowCopyReads.ps1
 ```
