@@ -38,14 +38,63 @@ try {
     }
     finally { $stream.Dispose() }
 
-    $created = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{
-        Volume = $Volume
-        Context = 'ClientAccessible'
+    # Only coordinate with the creation monitor if ParanoidPlus is installed.
+    # Do not whitelist WmiPrvSE.exe: it may create unrelated snapshots.
+    $installDir = Join-Path $env:LOCALAPPDATA 'ParanoidPlus'
+    $stateDir = Join-Path $installDir 'State'
+    $testMutex = $null
+    $hasTestMutex = $false
+    try {
+        if ((Test-Path -LiteralPath (Join-Path $installDir 'Alert-ShadowCopy.ps1') -PathType Leaf) -and
+            (Test-Path -LiteralPath $stateDir -PathType Container)) {
+            try {
+                $testMutexName = 'Global\ParanoidPlusShadowCopyTest-' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                $testMutex = [System.Threading.Mutex]::new($false, $testMutexName)
+                try {
+                    $hasTestMutex = $testMutex.WaitOne(10000)
+                }
+                catch [System.Threading.AbandonedMutexException] {
+                    $hasTestMutex = $true
+                }
+                if (-not $hasTestMutex) {
+                    Write-Warning 'Timed out coordinating with the creation monitor; the test may produce a normal creation alert.'
+                }
+            }
+            catch {
+                Write-Warning 'Could not coordinate with the creation monitor; the test may produce a normal creation alert.'
+            }
+        }
+
+        $created = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{
+            Volume = $Volume
+            Context = 'ClientAccessible'
+        }
+        if ($created.ReturnValue -ne 0 -or -not $created.ShadowID) {
+            throw "VSS test snapshot creation failed: $($created.ReturnValue)"
+        }
+        $shadowId = $created.ShadowID
+
+        if ($hasTestMutex) {
+            try {
+                $testWhitelistDir = Join-Path $stateDir 'ShadowCopyTestWhitelist'
+                New-Item -ItemType Directory -Path $testWhitelistDir -Force | Out-Null
+                $token = Join-Path $testWhitelistDir (([guid]$shadowId).ToString('D') + '.txt')
+                Set-Content -LiteralPath $token -Value ([DateTime]::UtcNow.AddMinutes(5).Ticks) -Encoding ASCII
+                Write-Host 'Registered a one-shot creation whitelist for the exact test snapshot.'
+                # Prune old, unconsumed tokens from previous tests.
+                Get-ChildItem -LiteralPath $testWhitelistDir -Filter '*.txt' -File |
+                    Where-Object { $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-5) } |
+                    ForEach-Object { Remove-Item -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+            }
+            catch {
+                Write-Warning 'Could not register the test snapshot whitelist; the creation alert remains enabled.'
+            }
+        }
     }
-    if ($created.ReturnValue -ne 0 -or -not $created.ShadowID) {
-        throw "VSS test snapshot creation failed: $($created.ReturnValue)"
+    finally {
+        if ($hasTestMutex) { $testMutex.ReleaseMutex() }
+        if ($testMutex) { $testMutex.Dispose() }
     }
-    $shadowId = $created.ShadowID
     $shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $shadowId }
     if (-not $shadow -or -not $shadow.DeviceObject) {
         throw 'Could not identify the newly created VSS test snapshot device.'
