@@ -1,9 +1,10 @@
 # ParanoidPlus
 
-ParanoidPlus is a small Windows monitoring toolkit for two things that are easy to miss during normal desktop use:
+ParanoidPlus is a small Windows monitoring toolkit for three things that are easy to miss during normal desktop use:
 
 - successful **Type 3 (Network)** and **Type 10 (RemoteInteractive/RDP)** logons;
-- installation of new Windows services, with extra attention given to service registrations that look unusual.
+- installation of new Windows services, with extra attention given to service registrations that look unusual;
+- creation of volume shadow copies, including through the WMI/CIM interface.
 
 It is intentionally simple. ParanoidPlus uses Windows Event Logs, PowerShell, and Task Scheduler rather than installing a background agent of its own.
 
@@ -24,23 +25,26 @@ Runtime data is kept in dedicated subdirectories:
 
 The installer adds the script directory to the current user's `PATH`.
 
-ParanoidPlus has three monitoring scripts:
+ParanoidPlus has five monitoring scripts:
 
 | File | Purpose |
 | --- | --- |
 | `Check-RemoteLogons.ps1` | Manual report of successful Type 3 and Type 10 logons since the last reboot, or all retained logons with `-All`. |
 | `Alert-RemoteLogon.ps1` | Invoked by Task Scheduler when a matching Event 4624 occurs; logs new matching events and produces an audible warning and desktop dialog. |
 | `Log-ServiceInstall.ps1` | Invoked on Event 7045; skips whitelisted services, logs other service installations, and alerts when an installation meets suspicious heuristics. |
+| `Check-ShadowCopies.ps1` | Manual report of VSSAudit Event 8222 creation events since the last reboot, or all retained creation events with `-All`. |
+| `Alert-ShadowCopy.ps1` | Invoked on VSSAudit Event 8222; logs all new matching creation events and produces an audible warning and desktop dialog. |
 | `ServiceWhitelist.txt` | User-editable service-name whitelist; matching services are skipped entirely. |
 
-Two scheduled tasks are created:
+Three scheduled tasks are created:
 
 ```text
 Remote Logon Alert
 Service Install Logger
+Shadow Copy Alert
 ```
 
-`Check-RemoteLogons.ps1` is deliberately **not** a scheduled task.
+`Check-RemoteLogons.ps1` and `Check-ShadowCopies.ps1` are deliberately **not** scheduled tasks.
 
 ## Installation
 
@@ -56,13 +60,14 @@ Set-ExecutionPolicy -Scope Process Bypass
 `Install.ps1`:
 
 - creates `%LOCALAPPDATA%\ParanoidPlus` plus `Logs` and `State` subdirectories;
-- initializes the remote-logon cursor on first install (without overwriting it on upgrades);
+- initializes the remote-logon and shadow-copy cursors on first install (without overwriting them on upgrades);
+- enables success auditing for Object Access > Audit Application Generated, using the audit subcategory GUID and leaving failure auditing unchanged;
 - copies the monitoring scripts there;
 - creates `ServiceWhitelist.txt` on first install without overwriting later local edits;
 - adds that directory to the user's persistent `PATH`;
 - sets the current user's PowerShell execution policy to `RemoteSigned`;
-- creates the `Remote Logon Alert` and `Service Install Logger` tasks;
-- allows both tasks to run on battery power;
+- creates the `Remote Logon Alert`, `Service Install Logger`, and `Shadow Copy Alert` tasks;
+- allows all tasks to run on battery power;
 - sets multiple-instance handling to `Parallel`, so an open alert dialog does not block a later event.
 
 The process-scoped `Bypass` used to launch the installer applies only to that PowerShell session.
@@ -254,12 +259,56 @@ Remove-Item "$testDir" -Recurse -Force
 
 If you repeat the test immediately, use a new service name if Windows is still holding the previous service registration open.
 
+## Volume shadow copy monitoring
+
+ParanoidPlus v1.4 monitors **Security Event 8222** from provider `VSSAudit`. It logs each new matching event and produces an audible warning (700 Hz followed by 1200 Hz) and a topmost desktop dialog. This detects audited shadow copy creation even when no command-line VSS utility is invoked; a controlled `Win32_ShadowCopy.Create` WMI/CIM test on Windows 11 Pro generated this event.
+
+The event includes the recorded requester process, user account, snapshot ID, source volume and other snapshot information. The full event message is retained locally without reading any files from the snapshot. If message rendering is unavailable, the event XML is used instead. The log can contain usernames, SIDs, machine names, paths and volume identifiers; redact these before sharing.
+
+```text
+%LOCALAPPDATA%\ParanoidPlus\Logs\ShadowCopy.log
+%LOCALAPPDATA%\ParanoidPlus\State\ShadowCopy.lastid
+```
+
+The cursor is initialized to the current Security log position on first installation and preserved on upgrades. A per-user mutex prevents parallel task instances from processing the same records concurrently. Every new matching event is logged before any popup is displayed; if several arrive together, the popup shows the latest one and the number logged. A visible dialog requires the interactive Windows desktop.
+
+Every creation event is logged and alerted; there is no shadow-copy whitelist in v1.4. A WMI/CIM request may be attributed to `WmiPrvSE.exe` instead of the initiating application, so the recorded executable is not always the original caller. A creation event does not establish that anyone accessed or transmitted snapshot data. Native COM/C++ requester coverage has not yet been independently tested.
+
+To check creation events manually (not the current snapshot inventory):
+
+```powershell
+Check-ShadowCopies.ps1
+Check-ShadowCopies.ps1 -All
+```
+
+The default is since the last boot; `-All` reports all creation events still retained in the Security log. An empty report does not prove that no shadow copies were created.
+
+The installer enables the required success auditing. To inspect it manually on English Windows:
+
+```powershell
+auditpol /get /subcategory:"Application Generated"
+```
+
+Group Policy or later audit-policy changes may override this setting. The audit setting applies to other application-generated security events too and may increase Security log usage.
+
+### Testing the shadow copy alert
+
+From an elevated Windows PowerShell prompt in the repository, after installing ParanoidPlus:
+
+```powershell
+.\test\Test-ShadowCopyAlert.ps1 -Volume C:\
+```
+
+Specify a local NTFS test volume explicitly; prefer a disposable volume if available. This creates a real local snapshot through WMI/CIM (not a System Restore point), so it consumes shadow storage and Windows may reclaim older snapshots if storage is exhausted. No snapshot files are opened or transferred. The test waits for the matching Event 8222 and the ParanoidPlus log entry, then removes only the snapshot it created by its exact ID. Check the audible alert and popup manually.
+
+The WMI/CIM creation test on Windows 11 Pro produced Event 8222, but deletion of that test snapshot produced no VSSAudit event. Deletion, exposure, file access, network transfer and ETW tracing are outside the scope of v1.4.
+
 ## Verify the scheduled tasks
 
 ```powershell
 Get-ScheduledTask |
     Where-Object {
-        $_.TaskName -in 'Remote Logon Alert','Service Install Logger'
+        $_.TaskName -in 'Remote Logon Alert','Service Install Logger','Shadow Copy Alert'
     } |
     Select-Object TaskName,TaskPath,State
 ```
@@ -269,9 +318,10 @@ The expected Task Scheduler entries are:
 ```text
 Remote Logon Alert
 Service Install Logger
+Shadow Copy Alert
 ```
 
-There is no `Check-RemoteLogon` or `Check-ServiceCreation` task.
+There is no `Check-RemoteLogon`, `Check-ServiceCreation`, or `Check-ShadowCopies` task.
 
 ## Uninstall
 
@@ -281,7 +331,7 @@ Run from an elevated PowerShell session:
 .\Uninstall.ps1
 ```
 
-The current uninstaller removes the two scheduled tasks but intentionally leaves the installed scripts, logs, user `PATH` entry, and execution-policy setting intact.
+The current uninstaller removes the three scheduled tasks but intentionally leaves the installed scripts, logs, user `PATH` entry, execution-policy setting, and application-generated auditing policy intact.
 
 ## Security model and limitations
 
@@ -292,7 +342,8 @@ It can tell you about the Windows events it watches; it cannot prove that a mach
 - malware already executing in an existing user session does not necessarily require a new Type 3 or Type 10 logon;
 - software can persist through mechanisms other than service installation;
 - Windows auditing must actually record an event for an event-driven monitor to see it;
-- remote-logon logging requires the interactive user's event-triggered task to run before the corresponding Windows Security records expire;
+- remote-logon and shadow-copy logging require the interactive user's event-triggered task to run before the corresponding Windows Security records expire;
+- shadow copy creation monitoring detects only Event 8222, not all imaging or data access activity;
 - heuristic service classification can produce both false positives and false negatives.
 
 Use the alerts as evidence to investigate, not as a substitute for normal endpoint security, backups, patching, and account protection.
@@ -301,7 +352,9 @@ Use the alerts as evidence to investigate, not as a substitute for normal endpoi
 
 ```text
 Alert-RemoteLogon.ps1
+Alert-ShadowCopy.ps1
 Check-RemoteLogons.ps1
+Check-ShadowCopies.ps1
 Install.ps1
 Log-ServiceInstall.ps1
 ServiceWhitelist.txt
@@ -309,4 +362,5 @@ Uninstall.ps1
 README.md
 test\Test-RemoteLogonAlert.ps1
 test\Test-ServiceInstallAlert.ps1
+test\Test-ShadowCopyAlert.ps1
 ```

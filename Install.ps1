@@ -20,10 +20,26 @@ if (-not (Test-Path $remoteIdFile)) {
     Set-Content -Path $remoteIdFile -Value $latestSecurityEvent.RecordId
 }
 
+# Enable successful application-generated audits (Object Access).
+# The GUID avoids dependence on the Windows display language.
+& auditpol.exe /set '/subcategory:{0cce9222-69ae-11d9-bed3-505054503030}' /success:enable
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not enable application-generated auditing (auditpol exit code $LASTEXITCODE)."
+}
+
+$shadowIdFile = Join-Path $stateDir 'ShadowCopy.lastid'
+if (-not (Test-Path $shadowIdFile)) {
+    # Begin logging new shadow copies; do not backfill the existing Security log.
+    $latestSecurityEvent = Get-WinEvent -LogName 'Security' -MaxEvents 1 -ErrorAction Stop
+    Set-Content -Path $shadowIdFile -Value $latestSecurityEvent.RecordId
+}
+
 $scriptNames = @(
     'Check-RemoteLogons.ps1',
     'Alert-RemoteLogon.ps1',
     'Log-ServiceInstall.ps1',
+    'Check-ShadowCopies.ps1',
+    'Alert-ShadowCopy.ps1',
     'Run-Hidden.vbs'
 )
 
@@ -121,6 +137,10 @@ $serviceSubscription = @"
 <QueryList><Query Id="0" Path="System"><Select Path="System">*[System[EventID=7045]]</Select></Query></QueryList>
 "@
 
+$shadowSubscription = @"
+<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[Provider[@Name='VSSAudit'] and (EventID=8222)]]</Select></Query></QueryList>
+"@
+
 Register-EventTask `
     -TaskName 'Remote Logon Alert' `
     -Subscription $remoteSubscription `
@@ -133,14 +153,23 @@ Register-EventTask `
     -ScriptPath (Join-Path $installDir 'Log-ServiceInstall.ps1') `
     -MultipleInstancesPolicy 'Parallel'
 
+Register-EventTask `
+    -TaskName 'Shadow Copy Alert' `
+    -Subscription $shadowSubscription `
+    -ScriptPath (Join-Path $installDir 'Alert-ShadowCopy.ps1') `
+    -MultipleInstancesPolicy 'Parallel'
+
 Write-Host
 Write-Host 'Installed:'
 Write-Host "  $installDir\Check-RemoteLogons.ps1   (manual check; no scheduled task)"
+Write-Host "  $installDir\Check-ShadowCopies.ps1  (manual check; no scheduled task)"
 Write-Host "  $installDir\ServiceWhitelist.txt     (service alert whitelist)"
 Write-Host "  $logDir\RemoteLogon.log              (remote logon log)"
 Write-Host "  $logDir\ServiceInstall.log           (service installation log)"
+Write-Host "  $logDir\ShadowCopy.log               (shadow copy creation log)"
 Write-Host '  Scheduled task: Remote Logon Alert'
 Write-Host '  Scheduled task: Service Install Logger'
+Write-Host '  Scheduled task: Shadow Copy Alert'
 Write-Host
-Write-Host 'Both scheduled tasks may run on battery and use Parallel multiple-instance handling.'
+Write-Host 'All scheduled tasks may run on battery and use Parallel multiple-instance handling.'
 Write-Host 'Open a new shell to inherit the persistent PATH change.'

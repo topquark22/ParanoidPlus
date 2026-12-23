@@ -2,7 +2,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-foreach ($taskName in @('Remote Logon Alert', 'Service Install Logger')) {
+foreach ($taskName in @('Remote Logon Alert', 'Service Install Logger', 'Shadow Copy Alert')) {
     if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
         Write-Host "Removed scheduled task: $taskName"
@@ -10,5 +10,5 @@ foreach ($taskName in @('Remote Logon Alert', 'Service Install Logger')) {
 }
 
 Write-Host
-Write-Host 'The %LOCALAPPDATA%\ParanoidPlus directory, logs, user PATH entry, and CurrentUser execution policy were left unchanged.'
+Write-Host 'The %LOCALAPPDATA%\ParanoidPlus directory, logs, user PATH entry, CurrentUser execution policy, and application-generated auditing policy were left unchanged.'
 Write-Host 'Remove or change those manually if desired.'
